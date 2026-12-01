@@ -1,60 +1,60 @@
-# DeepAgents Backend Lab
+# DeepAgents 后端实验室
 
-> A focused engineering lab for exploring persistent virtual filesystems, isolated code execution, and pluggable backend protocols in DeepAgents.
+> 专注于 DeepAgents 后端能力的工程实验项目，探索持久化虚拟文件系统、隔离代码执行和可插拔后端协议。
 
 ![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
 ![DeepAgents](https://img.shields.io/badge/DeepAgents-0.7.18-111827)
-![SQLite](https://img.shields.io/badge/SQLite-Persistence-003B57?logo=sqlite&logoColor=white)
-![OpenSandbox](https://img.shields.io/badge/OpenSandbox-Isolated_Execution-7C3AED)
+![SQLite](https://img.shields.io/badge/SQLite-%E6%8C%81%E4%B9%85%E5%8C%96-003B57?logo=sqlite&logoColor=white)
+![OpenSandbox](https://img.shields.io/badge/OpenSandbox-%E9%9A%94%E7%A6%BB%E6%89%A7%E8%A1%8C-7C3AED)
 
-## Why this repository exists
+## 项目定位
 
-Agent systems need more than an LLM loop. They need a controlled place to read and write files, execute commands, preserve state, and move artifacts across trust boundaries. This repository isolates those infrastructure concerns into small, inspectable backend experiments.
+Agent 系统除了调用大模型，还需要在受控环境中读写文件、执行命令、保存状态，并在不同信任边界之间传递产物。本仓库将这些基础能力拆成规模小、便于检查的后端实验。
 
-It complements the production-oriented `ChipChain-Procurement-Agent` project: ideas are validated here first, then integrated into a larger multi-agent application with lifecycle management, observability, persistence, and guardrails.
+本项目与面向实际业务的 `ChipChain-Procurement-Agent` 采购助手配套：先在这里验证方案，再将成熟能力接入具备生命周期管理、可观测性、持久化和安全护栏的多 Agent 应用。
 
-## Implementations
+## 功能模块
 
-| Module | Purpose | Persistence | Execution isolation |
+| 模块 | 主要用途 | 状态保存方式 | 执行隔离 |
 | --- | --- | --- | --- |
-| `statebackend.py` | Minimal DeepAgents chat using the built-in `StateBackend` | LangGraph in-memory checkpoint | No |
-| `sqlitebackend.py` | Backend protocol implementation backed by SQLite virtual files | SQLite file or memory DB | No |
-| `opensandboxbackend.py` | DeepAgents `BaseSandbox` adapter for OpenSandbox | Sandbox lifecycle | Yes |
-| `opensandbox_test.py` | End-to-end sandbox, command, file and interpreter smoke test | Ephemeral sandbox | Yes |
+| `statebackend.py` | 使用内置 `StateBackend` 的最小 DeepAgents 对话示例 | LangGraph 内存检查点 | 否 |
+| `sqlitebackend.py` | 基于 SQLite 虚拟文件实现后端协议 | SQLite 文件或内存数据库 | 否 |
+| `opensandboxbackend.py` | 将 OpenSandbox 接入 DeepAgents `BaseSandbox` 接口 | 由沙箱生命周期决定 | 是 |
+| `opensandbox_test.py` | 验证沙箱、命令、文件和代码解释器的端到端冒烟脚本 | 临时沙箱 | 是 |
 
-## Architecture
+## 系统架构
 
 ```mermaid
 flowchart LR
-    A[Deep Agent] --> P[Backend Protocol]
+    A[主 Agent] --> P[后端协议]
     P --> S[StateBackend]
     P --> Q[SQLiteBackend]
     P --> O[OpenSandboxBackend]
-    Q --> DB[(SQLite Virtual Files)]
-    O --> X[Isolated Sandbox]
-    X --> C[Commands]
-    X --> F[Files]
-    X --> I[Code Interpreter]
+    Q --> DB[(SQLite 虚拟文件)]
+    O --> X[隔离沙箱]
+    X --> C[命令执行]
+    X --> F[文件操作]
+    X --> I[代码解释器]
 ```
 
-## Engineering focus
+## 工程重点
 
-- Protocol-oriented backend design instead of coupling agents to a concrete filesystem.
-- Thread-safe SQLite access for read-modify-write operations used by LangGraph worker pools.
-- Command execution and file transfer primitives compatible with DeepAgents sandbox helpers.
-- Explicit network policy and sandbox lifecycle management.
-- Small runnable examples that make backend trade-offs easy to compare.
+- 面向协议设计后端，避免 Agent 与某一种具体文件系统绑定。
+- 为 LangGraph 工作线程池中的“读取—修改—写入”操作提供线程安全的 SQLite 访问。
+- 提供与 DeepAgents 沙箱辅助能力兼容的命令执行和文件传输接口。
+- 明确网络访问策略，统一管理沙箱的创建与回收。
+- 提供可直接运行的小型示例，便于比较不同后端的取舍。
 
-## Quick start
+## 快速开始
 
 ```bash
 python -m venv .venv
-# Windows: .venv\Scripts\activate
-# macOS/Linux: source .venv/bin/activate
+# Windows 激活环境：.venv\Scripts\activate
+# macOS/Linux 激活环境：source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-Copy `.env.example` to `.env` and provide only the credentials required by the example you want to run.
+将 `.env.example` 复制为 `.env`，只填写所运行示例需要的凭据。
 
 ```bash
 python statebackend.py
@@ -62,67 +62,67 @@ python opensandbox_test.py
 python opensandboxbackend.py
 ```
 
-`SQLiteBackend` is designed to be imported by tests or another DeepAgents application:
+`SQLiteBackend` 可以在测试或其他 DeepAgents 应用中导入使用：
 
 ```python
 from sqlitebackend import SQLiteBackend
 
 backend = SQLiteBackend("agent-files.sqlite")
-backend.write("/notes/plan.md", "# Execution plan")
+backend.write("/notes/plan.md", "# 执行计划")
 ```
 
-## Security note
+## 安全说明
 
-Do not commit `.env` files or API keys. OpenSandbox examples use `SANDBOX_DOMAIN` (default `http://127.0.0.1:18080`) and require `SANDBOX_API_KEY`; there is no embedded credential. In this workspace the existing VirtualBox/OpenSandbox VM is managed by the sibling Agent project's `start_web.py`. Start that first; this lab does not install/start Docker Desktop or a sandbox server.
+不要提交 `.env` 文件或 API 密钥。OpenSandbox 示例通过 `SANDBOX_DOMAIN` 指定服务地址，默认值为 `http://127.0.0.1:18080`，并要求配置 `SANDBOX_API_KEY`，代码中不嵌入凭据。本工作区已有的 VirtualBox/OpenSandbox 虚拟机由同级采购助手项目的 `start_web.py` 管理，请先运行该启动器。本实验项目不安装或启动 Docker Desktop，也不自行启动沙箱服务。
 
-## Confined host file exchange
+## 受限的宿主文件交换
 
-`upload_file_from_local` reads only from `LAB_IMPORT_ROOT`; `download_file_to_local` writes only to `LAB_EXPORT_ROOT`. Defaults are `agent_workspace/imports` and `agent_workspace/exports` inside this repository. Paths passed to the tools are relative to their respective directory, or absolute paths already inside it. For example, place a manually selected CSV into `imports/input.csv`, ask to upload `input.csv` to `/tmp/input.csv`, and save a generated result using `report/result.csv` under exports.
+`upload_file_from_local` 只从 `LAB_IMPORT_ROOT` 读取文件；`download_file_to_local` 只向 `LAB_EXPORT_ROOT` 写入文件。默认目录分别为本仓库内的 `agent_workspace/imports` 和 `agent_workspace/exports`。工具接收相对于对应目录的路径，也允许使用已经位于该目录内的绝对路径。例如，将人工选定的 CSV 放入 `agent_workspace/imports/input.csv`，让工具把 `input.csv` 上传到 `/tmp/input.csv`；生成的结果可通过 `report/result.csv` 保存到导出目录。
 
-The host enforces the boundary independently of model instructions:
+这些边界由宿主程序强制执行，不依赖模型是否遵守提示词：
 
-- Parent traversal, outside paths, Windows drive-relative paths, alternate streams, reserved devices, symlinks and reparse points are rejected. Existing hardlinked files are rejected too.
-- Credential locations and names such as `.env*`, `.ssh`, `.aws`, `.netrc`, `.npmrc`, private key formats and credential JSON files cannot be transferred. This is a name-based protection, not a guarantee that an arbitrary business file contains no sensitive content; the operator selects files for imports.
-- Each file is limited to 5 MiB by default (`LAB_TRANSFER_MAX_BYTES`); uploads use bounded reads and downloads stop the remote byte stream when the limit is crossed.
-- Existing exports cannot be overwritten by default. Only an operator's `LAB_ALLOW_OVERWRITE=true` enables replacement; the model cannot change this setting. New exports use exclusive creation; explicit replacements use a sibling temporary file and atomic replace.
+- 拒绝父目录穿越、目录外路径、Windows 盘符相对路径、备用数据流、保留设备名、符号链接和重解析点；已有的硬链接文件同样会被拒绝。
+- 禁止传输 `.env*`、`.ssh`、`.aws`、`.netrc`、`.npmrc`、私钥格式和凭据 JSON 文件等敏感位置或名称。这是基于名称的保护，不能保证任意业务文件都不含敏感内容，导入文件仍需由操作者选择。
+- 单文件默认上限为 5 MiB，可通过 `LAB_TRANSFER_MAX_BYTES` 配置；上传采用有界读取，下载在超过上限时停止读取远端字节流。
+- 默认不覆盖已有导出文件。只有操作者设置 `LAB_ALLOW_OVERWRITE=true` 才允许替换，模型不能修改该配置。新文件采用独占创建；明确允许的替换使用同目录临时文件和原子替换。
 
-Use private directories writable only by the user running the lab. Do not select a home directory or repository root as a transfer root. Link checks reject existing escapes, but do not provide an OS sandbox against a hostile local process concurrently replacing parent directories. Untrusted local users require separate OS accounts and directory permissions. The main procurement project's file transfer path is independent of this experiment.
+请使用仅运行实验的用户可写的私有目录，不要把用户主目录或仓库根目录作为传输根目录。链接检查可以拒绝已有的越界路径，但无法在恶意本地进程并发替换父目录时提供操作系统级隔离。面对不受信任的本地用户，需要配合独立系统账号和目录权限。主采购项目的文件传输链路与本实验相互独立。
 
-## Resource lifetime and execution
+## 资源回收与执行限制
 
-`opensandboxbackend.py` and the real smoke script kill only their self-created sandbox in cleanup and then close local HTTP resources. Model construction failure, exceptions, Ctrl+C and normal chat exit use the same cleanup. A remote cleanup failure is reported; the server-side TTL is a fallback, and cleanup cannot be guaranteed after forced process termination.
+`opensandboxbackend.py` 和真实冒烟脚本在清理时只销毁各自创建的沙箱，随后关闭本地 HTTP 资源。模型构造失败、运行异常、Ctrl+C 和正常退出对话都使用同一套清理流程。远端清理失败会明确报告，服务端 TTL 作为兜底；进程被强制终止后无法保证立即完成清理。
 
-`SANDBOX_TIMEOUT_SECONDS` defaults to 600, `SANDBOX_COMMAND_TIMEOUT_SECONDS` to 120. Commands must have a finite 1–1800 second timeout. `SANDBOX_OUTPUT_MAX_BYTES` defaults to 64 KiB; returned output is truncated with `truncated=True`, and unknown completion codes return a nonzero status. The SDK receives the remote execution object before this adapter truncates its logs, so this cap bounds the adapter return rather than promising a remote process cannot generate more logs.
+`SANDBOX_TIMEOUT_SECONDS` 默认为 600 秒，`SANDBOX_COMMAND_TIMEOUT_SECONDS` 默认为 120 秒。命令超时必须是 1–1800 秒的有限值。`SANDBOX_OUTPUT_MAX_BYTES` 默认为 64 KiB；返回内容超限时会被截断并标记 `truncated=True`，未知完成码按非零状态返回。SDK 会先接收到远端执行对象，适配器再截断其中的日志，因此这里限制的是适配器返回量，不能保证远端进程不会产生更多日志。
 
-File protocol operations use the checked-in `sandbox_file_helper.py` through a separate complete JSON envelope. User paths, text and locally compiled include-glob expressions are base64-encoded data; they never become shell/Python source. The helper uses only the remote Python standard library. Its serialized UTF-8 envelope shares the configured 64 KiB default response budget, but is bounded before transmission. A malformed or transport-truncated envelope returns an explicit protocol error. Plain `execute()` retains its existing bounded log and timeout behavior.
+文件协议通过仓库内的 `sandbox_file_helper.py` 执行，并使用独立、完整的 JSON 消息封装。用户路径、文本和本地编译的 include-glob 表达式都作为 Base64 编码的数据传入，不会拼接为 Shell 或 Python 源码。辅助脚本只使用远端 Python 标准库。序列化后的 UTF-8 消息采用配置的响应预算，默认 64 KiB，并在发送前完成大小限制；消息格式错误或传输截断都会返回明确的协议错误。普通 `execute()` 保留原有的日志上限与超时行为。
 
-| Operation | Bound and continuation |
+| 操作 | 限制与后续读取方式 |
 | --- | --- |
-| `read(path, offset=0, limit=2000)` | Returns whole source lines that fit the response, with `start_line`, `end_line`, `total_lines`, and `next_offset`. Continue using `next_offset` until it is `None`; a budget-limited page can contain fewer than `limit` lines. Offsets are zero based. |
-| Very long line / binary read | A line that cannot fit, non-UTF-8 text, or a file over the file byte limit returns an explicit bounded error. There is no partial-line success. A scan may reject an oversized line beyond the requested window while determining the total line count. |
-| `grep` | Literal text search. `max_count` and serialized response bytes both bound results. An additional matching line establishes `truncated=True`; an exact count with no omitted matches is complete. If one matching line cannot fit, an explicit error replaces partial success. Binary files are skipped; oversized text files/lines fail explicitly. |
-| `ls` / `glob` | These SDK result types have no truncation/continuation field. A result set or entry that cannot fit returns a bounded error instructing the caller to narrow the directory/pattern. No silently partial listing is returned. |
-| `write` / `edit` | Written content and resulting edited files are bounded by the file byte limit (5 MiB default). Inline helper request data (path, search pattern, replacement strings) has a 32 KiB cap to keep shell invocation bounded; larger replacements need smaller edits. Acknowledgements are checked before mutation; failed transport after a mutation says to inspect the file before retrying. No automatic write/edit retry occurs. |
+| `read(path, offset=0, limit=2000)` | 只返回响应预算内可完整容纳的源文件行，并提供 `start_line`、`end_line`、`total_lines` 和 `next_offset`。使用 `next_offset` 继续读取，直到其值为 `None`；受预算限制时，一页可能少于 `limit` 行。偏移量从 0 开始。 |
+| 超长行或二进制读取 | 单行无法容纳、文本不是 UTF-8，或文件超过字节上限时，返回大小受限的明确错误，不会把半行内容当作成功结果。为统计总行数，扫描过程也可能因请求窗口之外的超长行而拒绝读取。 |
+| `grep` | 按字面文本搜索，同时受 `max_count` 和序列化响应字节数限制。发现额外一条匹配时标记 `truncated=True`；恰好达到数量上限且没有遗漏时仍视为完整结果。单条匹配行无法容纳时返回明确错误，不返回部分成功结果。跳过二进制文件；文本文件或单行超限时明确报错。 |
+| `ls` / `glob` | 对应 SDK 结果类型没有截断或续读字段。结果集合或单个条目无法容纳时，返回大小受限的错误，提示缩小目录或匹配范围，不会静默返回不完整列表。 |
+| `write` / `edit` | 写入内容和编辑后的文件均受文件字节上限约束，默认 5 MiB。辅助脚本内联请求数据，包括路径、搜索模式和替换文本，上限为 32 KiB，以限制 Shell 调用大小；更大的替换需拆分为较小编辑。修改前检查确认响应是否可容纳；修改后若传输失败，会提示先检查文件再重试，不自动重试写入或编辑。 |
 
-Remote recursion is limited to 128 levels and does not descend through symlinks. Ordinary command timeouts still bound long traversals. This file helper does not change the separate host import/export roots, link refusal, file size or overwrite policy.
+远端递归深度上限为 128 层，不进入符号链接目录；长时间遍历仍受普通命令超时约束。文件辅助脚本不会改变独立的宿主导入/导出目录、链接拒绝、文件大小和覆盖策略。
 
-Async methods use the same helper and finite timeouts. Python cannot forcibly stop an already-running synchronous SDK call in a worker thread; a timed-out mutation therefore reports an unknown outcome and must be inspected before retrying. The remote command still receives the configured finite server timeout.
+异步方法使用同一辅助脚本和有限超时。Python 无法强制停止已在线程中运行的同步 SDK 调用，因此超时的修改操作会报告结果未知，重试前必须检查实际文件；远端命令仍接收已配置的有限服务端超时。
 
-## SQLite search and contract checks
+## SQLite 搜索与接口契约验证
 
-SQLite lists and globs fetch metadata only. Exact files use a primary-key lookup; directory descendants use the binary half-open range `[directory + '/', directory + '0')`, so `/notes` never includes `/notes2`, including with Unicode directory names. Metadata is traversed in path-keyset pages of 256 by default (`metadata_batch_size`, 1–4096). Grep first filters the requested directory and glob, then reads matching bodies one at a time and stops once an additional match establishes truncation. Glob retains only matching metadata for its modification-time sort; returned matches/listings still require memory proportional to the output. A root-wide or broad query still traverses its selected metadata and text; this is not a full-text index.
+SQLite 的列表和 glob 查询只读取元数据。精确文件使用主键查询；目录后代使用二进制排序下的半开区间 `[directory + '/', directory + '0')`，因此 `/notes` 不会包含 `/notes2`，Unicode 目录名也遵循同样规则。元数据默认按路径游标分批读取，每批 256 条，可通过 `metadata_batch_size` 配置为 1–4096。Grep 先按目录和 glob 筛选，再逐个读取匹配文件正文，发现额外匹配、足以确认结果被截断时即停止。Glob 只保留匹配项的元数据，用于按修改时间排序；返回结果和列表所需的内存仍与输出规模成正比。根目录或宽范围查询仍需遍历所选元数据和正文，这不是全文索引。
 
-Searches release the connection lock between metadata pages and body reads. They retain best-effort per-file reads under concurrent creates/edits rather than promising a cross-file snapshot; newly inserted paths before the keyset cursor may be absent from the current search. `BEGIN IMMEDIATE` protects read-modify-write operations across independent SQLite connections, with WAL and a 5 second busy timeout. Call `close()` or use `with SQLiteBackend(path) as backend:`. Files remain shared within the chosen database; select separate databases for isolation. The query plan and isolated 100,000-path measurements are recorded in [docs/backend-integrity-validation.md](docs/backend-integrity-validation.md).
+搜索在元数据分页和正文读取之间释放连接锁。并发创建或编辑时，只尽力保证逐文件读取，不承诺跨文件快照；新插入且排序位于当前路径游标之前的文件，可能不会出现在本次搜索中。`BEGIN IMMEDIATE` 配合 WAL 和 5 秒忙等待超时，保护独立 SQLite 连接之间的“读取—修改—写入”。使用后调用 `close()`，或使用 `with SQLiteBackend(path) as backend:`。同一数据库中的文件仍然共享，需要隔离时应选择不同数据库。查询计划和独立环境下的 100,000 条路径测量结果见 [后端完整性验证记录](docs/backend-integrity-validation.md)。
 
-The three backends share read, paginated read, edit ambiguity, replacement count, listing, glob and grep contracts. Their write lifetime differs: State and OpenSandbox support overwrite, while this SQLite implementation retains create-only `write` and uses `edit` for changes. State is tested inside a real LangGraph graph; the OpenSandbox adapter uses a fake transport that runs the actual trusted Python file helper payloads directly against a temporary tree. This exercises adapter/protocol behavior; it does not validate the remote network, POSIX shell execution or actual VM integration.
+三种后端共同验证读取、分页读取、编辑歧义、替换次数、列表、glob 和 grep 契约。写入生命周期有所不同：State 和 OpenSandbox 支持覆盖，而本 SQLite 实现的 `write` 只允许创建，后续修改使用 `edit`。State 在真实 LangGraph 图中测试；OpenSandbox 适配器使用模拟传输，将实际受信任的 Python 文件辅助脚本载荷直接运行在临时目录上。这验证的是适配器和协议行为，不代表已验证远端网络、POSIX Shell 执行或真实虚拟机集成。
 
-Run the offline checks from the repository root:
+在仓库根目录运行离线检查：
 
 ```powershell
 python -m unittest discover -s tests -p "test_*.py" -v
 python -m compileall -q file_transfer.py sandbox_config.py sandbox_file_helper.py opensandboxbackend.py opensandbox_test.py sqlitebackend.py statebackend.py
 ```
 
-GitHub Actions runs those checks on pushes and pull requests, on Linux/Windows with Python 3.11/3.12. It needs no model, sandbox or repository secrets and does not run `opensandbox_test.py`; that real smoke is an explicit manual command against the configured VM. The OS symlink test is skipped if the Windows runner account lacks symlink privileges; a deterministic reparse-point test and a separate real hardlink test still cover those refusal paths.
+GitHub Actions 在推送和拉取请求时，使用 Linux/Windows 与 Python 3.11/3.12 运行上述检查，无需模型、沙箱或仓库密钥，也不会运行 `opensandbox_test.py`。真实冒烟验证需要手动执行该脚本，连接已配置的虚拟机。如果 Windows 运行账号没有创建符号链接的权限，对应系统测试会跳过；确定性的重解析点测试和独立的真实硬链接测试仍覆盖相应拒绝路径。
 
-Migration is configuration-only plus SQLite WAL files: no stored file rows are rewritten. Keep SQLite database, `-wal` and `-shm` together while it is open; close all connections before copying a backup. Rollback can use the same database schema; do not replace the hardened transfer tools with unrestricted tools in a deployed application.
+迁移只涉及配置和 SQLite WAL 文件，不重写已存储的文件记录。数据库打开时，请将 SQLite 数据库、`-wal` 和 `-shm` 文件作为整体保留；复制备份前先关闭所有连接。回滚可继续使用同一数据库结构；已部署应用不要将受限传输工具替换为不受限制的工具。

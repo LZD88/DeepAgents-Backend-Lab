@@ -3,9 +3,9 @@
 from contextlib import closing
 from datetime import timedelta
 import os
+from pathlib import PurePosixPath
 from uuid import uuid4
 
-import httpx
 from deepagents import create_deep_agent
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage
@@ -22,29 +22,24 @@ from opensandbox.config import ConnectionConfigSync
 from opensandbox.models import NetworkPolicy, NetworkRule, WriteEntry
 from opensandbox.models.execd import RunCommandOpts
 
-from pathlib import Path
-from dotenv import load_dotenv
-
 from langchain_core.tools import tool
-
-load_dotenv()
-GLM_BASE_URL = os.getenv("GLM_BASE_URL", "")
-GLM_API_KEY = os.getenv("GLM_API_KEY", "")
+from file_transfer import TransferDenied
+from sandbox_config import SandboxSettings, owned_sandbox, transfer_policy
 
 class OpenSandboxBackend(BaseSandbox):
     """OpenSandbox implementation conforming to SandboxBackendProtocol.
 
-    Inherits all file operation helpers from BaseSandbox (ls, read_file,
-    write_file, glob, grep, etc.) and only implements the three primitives
-    that those helpers are built on: execute(), upload_files(), and
-    download_files().
+    Inherits the BaseSandbox file helpers and implements bounded command
+    execution plus controlled file transfer primitives.
     """
 
     def __init__(
         self,
         *,
         sandbox: SandboxSync,
-        timeout: int = 30 * 60,
+        timeout: int = 120,
+        max_output_bytes: int = 65536,
+        max_file_bytes: int = 5 * 1024 * 1024,
     ) -> None:
         """Wrap an existing OpenSandbox sandbox.
 
@@ -54,7 +49,11 @@ class OpenSandboxBackend(BaseSandbox):
                 is called without an explicit timeout.
         """
         self._sandbox = sandbox
+        if not 1 <= timeout <= 1800 or not 256 <= max_output_bytes <= 1048576 or not 1 <= max_file_bytes <= 100 * 1024 * 1024:
+            raise ValueError('backend resource limits are outside their allowed ranges')
         self._default_timeout = timeout
+        self._max_output_bytes = max_output_bytes
+        self._max_file_bytes = max_file_bytes
 
     @property
     def id(self) -> str:
@@ -77,7 +76,7 @@ class OpenSandboxBackend(BaseSandbox):
             command: Shell command string to execute.
             timeout: Maximum time in seconds to wait for completion.
                 If None, uses the backend's default timeout.
-                A timeout of 0 waits indefinitely.
+                Must be between 1 and 1800 seconds; unlimited waits are refused.
 
         Returns:
             ExecuteResponse with combined stdout/stderr output and exit code.
@@ -85,6 +84,8 @@ class OpenSandboxBackend(BaseSandbox):
         effective_timeout = (
             timeout if timeout is not None else self._default_timeout
         )
+        if not isinstance(effective_timeout, int) or isinstance(effective_timeout, bool) or not 1 <= effective_timeout <= 1800:
+            return ExecuteResponse(output='Command timeout must be between 1 and 1800 seconds', exit_code=1, truncated=False)
         return self._execute(command, timeout=effective_timeout)
 
     def _execute(
@@ -97,54 +98,52 @@ class OpenSandboxBackend(BaseSandbox):
 
         OpenSandbox's synchronous ``commands.run`` blocks until a foreground
         command finishes and returns an ``Execution`` with ``exit_code`` set.
-        A non-zero timeout is enforced server-side; ``timeout == 0`` waits
-        indefinitely.
+        The finite timeout is enforced server-side.
         """
-        opts = (
-            RunCommandOpts(timeout=timedelta(seconds=timeout))
-            if timeout != 0
-            else None
-        )
+        opts = RunCommandOpts(timeout=timedelta(seconds=timeout))
 
         try:
             execution = self._sandbox.commands.run(command, opts=opts)
         except Exception as exc:
             return ExecuteResponse(
-                output=f"Command execution failed: {exc}",
+                output=f"Command execution failed: {type(exc).__name__}",
                 exit_code=1,
                 truncated=False,
             )
 
-        return self._build_execute_response(execution)
+        return self._build_execute_response(execution, self._max_output_bytes)
 
     @staticmethod
-    def _build_execute_response(execution) -> ExecuteResponse:
+    def _build_execute_response(execution, max_bytes=65536) -> ExecuteResponse:
         """Convert an OpenSandbox execution result to ExecuteResponse."""
-        stdout_parts: list[str] = []
-        stderr_parts: list[str] = []
+        output = bytearray()
+        truncated = False
+        logs = execution.logs
+        for channel in ('stdout', 'stderr'):
+            for entry in getattr(logs, channel, None) or []:
+                text = str(entry.text)
+                # Bound conversion as well as the returned text.
+                remaining = max_bytes - len(output)
+                encoded = text[:remaining + 1].encode('utf-8')
+                output.extend(encoded[:remaining])
+                if len(encoded) > remaining:
+                    truncated = True
+                    break
+            if truncated:
+                break
+        exit_code = execution.exit_code
+        if exit_code is None:
+            exit_code = 1
+            suffix = b'\nCommand completion status is unknown.'
+            remaining = max_bytes - len(output)
+            output.extend(suffix[:remaining])
+            truncated = truncated or len(suffix) > remaining
+        return ExecuteResponse(output=bytes(output).decode('utf-8', errors='ignore'), exit_code=exit_code, truncated=truncated)
 
-        if execution.logs is not None:
-            if execution.logs.stdout:
-                stdout_parts.extend(entry.text for entry in execution.logs.stdout)
-            if execution.logs.stderr:
-                stderr_parts.extend(entry.text for entry in execution.logs.stderr)
-
-        output = "".join(stdout_parts)
-
-        if stderr_parts:
-            stderr_text = "".join(stderr_parts).strip()
-            if stderr_text:
-                output += f"\n<stderr>{stderr_text}</stderr>"
-
-        return ExecuteResponse(
-            output=output,
-            exit_code=execution.exit_code if execution.exit_code is not None else 0,
-            truncated=False,
-        )
-
-    # ------------------------------------------------------------------
-    # Primitive 2: download_files
-    # ------------------------------------------------------------------
+    @staticmethod
+    def _valid_path(path):
+        return (isinstance(path, str) and path.startswith('/') and '\\' not in path and '\x00' not in path
+                and '..' not in PurePosixPath(path).parts)
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
         """Download files from the sandbox as bytes.
@@ -160,7 +159,7 @@ class OpenSandboxBackend(BaseSandbox):
         responses: list[FileDownloadResponse] = []
 
         for path in paths:
-            if not path.startswith("/"):
+            if not self._valid_path(path):
                 responses.append(
                     FileDownloadResponse(
                         path=path, content=None, error="invalid_path"
@@ -169,12 +168,19 @@ class OpenSandboxBackend(BaseSandbox):
                 continue
 
             try:
-                content = self._sandbox.files.read_bytes(path)
+                parts = bytearray()
+                stream = self._sandbox.files.read_bytes_stream(path, chunk_size=min(65536, self._max_file_bytes + 1))
+                with closing(stream):
+                    for part in stream:
+                        if len(parts) + len(part) > self._max_file_bytes:
+                            raise TransferDenied('file exceeds transfer byte limit')
+                        parts.extend(part)
+                content = bytes(parts)
             except Exception as exc:
                 error = (
                     "file_not_found"
                     if getattr(exc, "status_code", None) == 404
-                    else f"download_failed: {exc}"
+                    else 'file_too_large' if isinstance(exc, TransferDenied) else f"download_failed: {type(exc).__name__}"
                 )
                 responses.append(
                     FileDownloadResponse(path=path, content=None, error=error)
@@ -207,10 +213,14 @@ class OpenSandboxBackend(BaseSandbox):
         valid_indices: list[int] = []
 
         for i, (path, content) in enumerate(files):
-            if not path.startswith("/"):
+            if not self._valid_path(path):
                 responses.append(
                     FileUploadResponse(path=path, error="invalid_path")
                 )
+                continue
+
+            if not isinstance(content, bytes) or len(content) > self._max_file_bytes:
+                responses.append(FileUploadResponse(path=path, error='file_too_large'))
                 continue
 
             write_entries.append(
@@ -229,7 +239,7 @@ class OpenSandboxBackend(BaseSandbox):
             for idx in valid_indices:
                 responses[idx] = FileUploadResponse(
                     path=responses[idx].path,
-                    error=f"upload_failed: {exc}",
+                    error=f"upload_failed: {type(exc).__name__}",
                 )
 
         return responses
@@ -275,8 +285,10 @@ def run_chat(agent):
     print("聊天已结束。")
 
 
-def build_file_transfer_tools(backend: "OpenSandboxBackend"):
+def build_file_transfer_tools(backend: "OpenSandboxBackend", policy=None):
     """把后端的 download_files / upload_files 原语暴露成智能体工具。"""
+
+    policy = policy or transfer_policy()
 
     @tool
     def download_file_to_local(sandbox_path: str, local_path: str) -> str:
@@ -286,16 +298,17 @@ def build_file_transfer_tools(backend: "OpenSandboxBackend"):
             sandbox_path: 沙箱内文件的绝对路径，例如 /tmp/result.csv
             local_path: 本地目标路径，例如 ./output/result.csv
         """
-        responses = backend.download_files([sandbox_path])
-        resp = responses[0]
-        if resp.error:
-            return f"下载失败：{resp.error}"
-        if resp.content is None:
-            return "下载失败：内容为空"
-        target = Path(local_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(resp.content)
-        return f"已下载 {sandbox_path} → {local_path}（{len(resp.content)} 字节）"
+        try:
+            policy.path(local_path, export=True)  # Reject host escapes before even reading the sandbox.
+            resp = backend.download_files([sandbox_path])[0]
+            if resp.error:
+                return f"下载失败：{resp.error}"
+            if resp.content is None:
+                return "下载失败：内容为空"
+            policy.write(local_path, resp.content)
+            return f"已保存到导出目录（{len(resp.content)} 字节）"
+        except (ValueError, OSError) as error:
+            return f"下载被拒绝：{type(error).__name__}"
 
     @tool
     def upload_file_from_local(local_path: str, sandbox_path: str) -> str:
@@ -305,36 +318,26 @@ def build_file_transfer_tools(backend: "OpenSandboxBackend"):
             local_path: 本地文件路径，例如 ./data/input.csv
             sandbox_path: 沙箱内目标绝对路径，例如 /tmp/input.csv
         """
-        source = Path(local_path)
-        if not source.is_file():
-            return f"上传失败：本地文件不存在 {local_path}"
-        content = source.read_bytes()
-        responses = backend.upload_files([(sandbox_path, content)])
-        resp = responses[0]
-        if resp.error:
-            return f"上传失败：{resp.error}"
-        return f"已上传 {local_path} → {sandbox_path}（{len(content)} 字节）"
+        try:
+            content = policy.read(local_path)
+            resp = backend.upload_files([(sandbox_path, content)])[0]
+            if resp.error:
+                return f"上传失败：{resp.error}"
+            return f"已从导入目录上传（{len(content)} 字节）"
+        except (ValueError, OSError) as error:
+            return f"上传被拒绝：{type(error).__name__}"
 
     return [download_file_to_local, upload_file_from_local]
 
 
-if __name__ == '__main__':
-    _PYTHON_VERSION = "3.11"
-    image = "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/code-interpreter:v1.0.2"
-    config = ConnectionConfigSync(
-        domain="http://localhost:8080",
-        api_key="2016",
-        use_server_proxy=True,
-        request_timeout=timedelta(seconds=60),
-        transport=httpx.HTTPTransport(limits=httpx.Limits(max_connections=20)),
-    )
-    sandbox = SandboxSync.create(
-        image,
+def create_sandbox(settings):
+    return SandboxSync.create(
+        settings.image,
         entrypoint=["/opt/opensandbox/code-interpreter.sh"],
-        env={"PYTHON_VERSION": _PYTHON_VERSION},
+        env={"PYTHON_VERSION": "3.11"},
         resource={"cpu": "2", "memory": "4Gi"},
-        timeout=timedelta(hours=2),
-        connection_config=config,
+        timeout=timedelta(seconds=settings.timeout_seconds),
+        connection_config=settings.connection(),
         network_policy=NetworkPolicy(  # 沙箱网络路由限制策略
             default_action="deny",
             egress=[
@@ -345,20 +348,19 @@ if __name__ == '__main__':
         )
     )
 
-    sandbox_backend = OpenSandboxBackend(sandbox=sandbox)
-    file_tools = build_file_transfer_tools(sandbox_backend)
 
-    model = init_chat_model("glm-4-flash", api_key=GLM_API_KEY, base_url=GLM_BASE_URL)
+def main():
+    settings = SandboxSettings.from_env()
+    policy = transfer_policy()
+    with owned_sandbox(lambda: create_sandbox(settings)) as sandbox:
+        backend = OpenSandboxBackend(sandbox=sandbox, timeout=settings.command_timeout_seconds,
+                                     max_output_bytes=settings.output_max_bytes, max_file_bytes=policy.max_bytes)
+        model = init_chat_model(os.getenv('GLM_MODEL', 'glm-4-flash'), api_key=os.getenv('GLM_API_KEY', ''), base_url=os.getenv('GLM_BASE_URL', ''))
+        agent = create_deep_agent(model=model, checkpointer=InMemorySaver(), backend=backend,
+            system_prompt='你是一个中文助手。文件仅从配置导入目录上传，下载仅写配置导出目录，默认不能覆盖。',
+            tools=build_file_transfer_tools(backend, policy))
+        run_chat(agent)
 
-    agent = create_deep_agent(
-        model=model,
-        checkpointer=InMemorySaver(),
-        backend=sandbox_backend,
-        system_prompt=(
-            "你是一个助手，请根据用户输入的指令进行相应的操作，默认用中文回答。\n"
-            "当用户要求把沙箱里的文件取回本地时，调用 download_file_to_local；\n"
-            "当用户要求把本地文件送进沙箱时，调用 upload_file_from_local。"
-        ),
-        tools=file_tools
-    )
-    run_chat(agent)
+
+if __name__ == '__main__':
+    main()

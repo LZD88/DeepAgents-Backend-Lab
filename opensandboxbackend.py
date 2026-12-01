@@ -2,8 +2,13 @@
 
 from contextlib import closing
 from datetime import timedelta
+import asyncio
+import base64
+import inspect
+import json
 import os
 from pathlib import PurePosixPath
+import shlex
 from uuid import uuid4
 
 from deepagents import create_deep_agent
@@ -16,8 +21,12 @@ from deepagents.backends.protocol import (
     ExecuteResponse,
     FileDownloadResponse,
     FileUploadResponse,
+    LsResult, ReadResult, GrepResult, GlobResult, WriteResult, EditResult,
 )
-from deepagents.backends.sandbox import BaseSandbox
+from deepagents.backends.utils import compile_grep_include_glob, InvalidGlobPatternError
+from wcmatch import glob as wcglob
+import sandbox_file_helper
+from deepagents.backends.sandbox import BaseSandbox, ASYNC_GREP_TIMEOUT, ASYNC_GLOB_TIMEOUT
 from opensandbox.config import ConnectionConfigSync
 from opensandbox.models import NetworkPolicy, NetworkRule, WriteEntry
 from opensandbox.models.execd import RunCommandOpts
@@ -29,8 +38,8 @@ from sandbox_config import SandboxSettings, owned_sandbox, transfer_policy
 class OpenSandboxBackend(BaseSandbox):
     """OpenSandbox implementation conforming to SandboxBackendProtocol.
 
-    Inherits the BaseSandbox file helpers and implements bounded command
-    execution plus controlled file transfer primitives.
+    File operations use a trusted bounded JSON helper. Ordinary shell command
+    logs keep their independent truncation semantics.
     """
 
     def __init__(
@@ -144,6 +153,133 @@ class OpenSandboxBackend(BaseSandbox):
     def _valid_path(path):
         return (isinstance(path, str) and path.startswith('/') and '\\' not in path and '\x00' not in path
                 and '..' not in PurePosixPath(path).parts)
+
+    def _file_operation(self, operation, path, result_type, **arguments):
+        if not self._valid_path(path):
+            return result_type(error='Invalid absolute file path.')
+        request = {'operation': operation, 'path': path, 'budget': self._max_output_bytes,
+                   'file_limit': self._max_file_bytes, **arguments}
+        request_bytes = json.dumps(request, ensure_ascii=False).encode('utf-8')
+        if len(request_bytes) > 32768:
+            return result_type(error='File helper request exceeds 32 KiB; narrow the pattern or replacement.')
+        encoded = base64.b64encode(request_bytes).decode()
+        encoded_path = base64.b64encode(path.encode()).decode()
+        # Only base64 data enters the shell; source is a checked-in trusted
+        # helper and no model-provided string is evaluated as Python or shell.
+        source = (inspect.getsource(sandbox_file_helper) +
+                  "\nrequest=json.loads(base64.b64decode('" + encoded + "'))\n" +
+                  "request['path']=base64.b64decode('" + encoded_path + "').decode('utf-8')\nrun(request)")
+        command = 'python3 -c ' + shlex.quote(source)
+        response = self._execute(command, timeout=self._default_timeout)
+        if response.truncated or response.exit_code != 0:
+            suffix = ' Edit outcome is unknown; inspect the file before retrying.' if operation == 'edit' else ''
+            return result_type(error='File protocol transport failed or was truncated.' + suffix)
+        try:
+            envelope = json.loads(response.output)
+            if envelope.get('version') != 1 or not isinstance(envelope.get('result'), dict):
+                raise ValueError('invalid envelope')
+            return result_type(**envelope['result'])
+        except (ValueError, TypeError, AttributeError):
+            suffix = ' Edit outcome is unknown; inspect the file before retrying.' if operation == 'edit' else ''
+            return result_type(error='Invalid or incomplete file protocol response.' + suffix)
+
+    @staticmethod
+    def _glob_arguments(pattern):
+        if pattern is None:
+            return {'include': None}
+        compile_grep_include_glob(pattern)  # shared validation and syntax
+        include, _ = wcglob.translate(pattern.lstrip('/'), flags=wcglob.BRACE | wcglob.GLOBSTAR)
+        return {'include': include, 'basename': '/' not in pattern}
+
+    def ls(self, path: str) -> LsResult:
+        return self._file_operation('ls', path, LsResult)
+
+    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
+        if not isinstance(offset, int) or not isinstance(limit, int):
+            return ReadResult(error='Read offset and limit must be integers.')
+        return self._file_operation('read', file_path, ReadResult, offset=offset, limit=limit)
+
+    def glob(self, pattern: str, path: str | None = None) -> GlobResult:
+        try:
+            arguments = self._glob_arguments(pattern)
+        except InvalidGlobPatternError as error:
+            return GlobResult(error=str(error)[:160])
+        return self._file_operation('glob', path or '/', GlobResult, **arguments)
+
+    def grep(self, pattern: str, path: str | None = None, glob: str | None = None,
+             *, max_count: int | None = None) -> GrepResult:
+        try:
+            arguments = self._glob_arguments(glob)
+        except InvalidGlobPatternError as error:
+            return GrepResult(error=str(error)[:160])
+        if not isinstance(pattern, str) or (max_count is not None and
+                (not isinstance(max_count, int) or isinstance(max_count, bool) or max_count < 0)):
+            return GrepResult(error='Search requires text and a nonnegative integer max_count.')
+        if len(pattern.encode('utf-8')) > self._max_file_bytes:
+            return GrepResult(error='Search pattern exceeds file byte limit.')
+        return self._file_operation('grep', path or '/', GrepResult,
+                                    pattern=pattern, max_count=max_count, **arguments)
+
+    def write(self, file_path: str, content: str) -> WriteResult:
+        if not self._valid_path(file_path):
+            return WriteResult(error='Invalid absolute file path.')
+        if not isinstance(content, str) or len(content.encode('utf-8')) > self._max_file_bytes:
+            return WriteResult(error='File exceeds file byte limit.')
+        if len(json.dumps({'path': file_path}, ensure_ascii=False).encode('utf-8')) + 64 > self._max_output_bytes:
+            return WriteResult(error='Write acknowledgement exceeds response limit; file was not written.')
+        preflight = self._file_operation('mkdir', file_path, WriteResult)
+        if preflight.error:
+            return preflight
+        response = self.upload_files([(file_path, content.encode('utf-8'))])[0]
+        if response.error:
+            return WriteResult(error='Write transport failed; inspect the file before retrying: ' + str(response.error))
+        return WriteResult(path=file_path)
+
+    def edit(self, file_path: str, old_string: str, new_string: str,
+             replace_all: bool = False) -> EditResult:
+        if not isinstance(old_string, str) or not isinstance(new_string, str):
+            return EditResult(error='Edit strings must be text.')
+        if len(old_string.encode('utf-8')) + len(new_string.encode('utf-8')) > self._max_file_bytes:
+            return EditResult(error='Edit payload exceeds file byte limit.')
+        return self._file_operation('edit', file_path, EditResult,
+                                    old=old_string, new=new_string, replace_all=replace_all)
+
+    async def _async_file(self, method, result_type, *args, timeout=None, mutation=False, **kwargs):
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(method, *args, **kwargs),
+                                          timeout=timeout or self._default_timeout + 5)
+        except TimeoutError:
+            suffix = ' Mutation outcome is unknown; inspect the file before retrying.' if mutation else ''
+            return result_type(error='File operation timed out.' + suffix)
+
+    # BaseSandbox async methods build their own shell helpers rather than
+    # calling sync overrides, so they must explicitly share this protocol.
+    async def als(self, path: str) -> LsResult:
+        return await self._async_file(self.ls, LsResult, path)
+
+    async def aread(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
+        return await self._async_file(self.read, ReadResult, file_path, offset, limit)
+
+    async def awrite(self, file_path: str, content: str) -> WriteResult:
+        return await self._async_file(self.write, WriteResult, file_path, content, mutation=True)
+
+    async def aedit(self, file_path: str, old_string: str, new_string: str,
+                    replace_all: bool = False) -> EditResult:
+        return await self._async_file(self.edit, EditResult, file_path, old_string,
+                                      new_string, replace_all, mutation=True)
+
+    async def agrep(self, pattern: str, path: str | None = None, glob: str | None = None,
+                    *, max_count: int | None = None) -> GrepResult:
+        return await self._async_file(self.grep, GrepResult, pattern, path, glob,
+                                      max_count=max_count, timeout=min(ASYNC_GREP_TIMEOUT, self._default_timeout + 5))
+
+    async def aglob(self, pattern: str, path: str | None = None) -> GlobResult:
+        return await self._async_file(self.glob, GlobResult, pattern, path,
+                                      timeout=min(ASYNC_GLOB_TIMEOUT, self._default_timeout + 5))
+
+    # ------------------------------------------------------------------
+    # Primitive 2: download_files
+    # ------------------------------------------------------------------
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
         """Download files from the sandbox as bytes.

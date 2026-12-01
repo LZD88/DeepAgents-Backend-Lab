@@ -54,13 +54,18 @@ class TransferTests(unittest.TestCase):
 
     def test_reparse_point_denied_without_requiring_windows_privileges(self):
         original = Path.lstat
-        target = self.root / 'in/junction'
+        # The policy resolves its roots (including Windows 8.3 aliases).
+        # Inject against that canonical target, not tempfile's original spelling.
+        target = self.policy.import_root / 'junction'
+        injected = []
         def lstat(path, *args, **kwargs):
             if path == target:
+                injected.append(path)
                 return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)
             return original(path, *args, **kwargs)
         with patch.object(Path, 'lstat', lstat), self.assertRaises(TransferDenied):
             self.policy.path('junction/a.txt')
+        self.assertTrue(injected, 'reparse fixture must intercept the actual canonical target')
 
     def test_override_requires_host_configuration_and_is_atomic(self):
         policy = FileTransferPolicy(self.root / 'in', self.root / 'out', max_bytes=16, allow_overwrite=True)

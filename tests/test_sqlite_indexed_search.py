@@ -1,0 +1,80 @@
+"""Index range and bounded candidate regressions on isolated SQLite data."""
+import sqlite3
+import time
+import tracemalloc
+import unittest
+
+from sqlitebackend import SQLiteBackend
+
+
+class SQLiteIndexedSearchTests(unittest.TestCase):
+    def test_100000_unrelated_paths_use_ranges_and_bounded_memory(self):
+        with SQLiteBackend() as backend:
+            backend._conn.executemany('INSERT INTO files VALUES (?,?,?,?)',
+                (('/unrelated/%06d.txt' % i, 'unrelated', 9, '2026-01-01') for i in range(100000)))
+            backend._conn.executemany('INSERT INTO files VALUES (?,?,?,?)',
+                (('/notes/%03d.txt' % i, 'needle', 6, '2026-01-01') for i in range(12)))
+            backend._conn.commit()
+            baseline = backend._conn.execute('EXPLAIN QUERY PLAN SELECT path,size,modified_at FROM files '
+                'WHERE path = ? OR substr(path,1,?) = ? ORDER BY path', ('/notes', 7, '/notes/')).fetchall()
+            improved = backend._conn.execute('EXPLAIN QUERY PLAN SELECT path,size,modified_at FROM files '
+                'WHERE path >= ? AND path < ? ORDER BY path LIMIT ?', ('/notes/', '/notes0', 256)).fetchall()
+            self.assertTrue(any('SCAN' in row['detail'] for row in baseline))
+            self.assertTrue(all('SEARCH' in row['detail'] for row in improved))
+            statements = []
+            backend._conn.set_trace_callback(statements.append)
+            tracemalloc.start()
+            started = time.perf_counter()
+            result = backend.grep('needle', '/notes', '*.txt')
+            elapsed = time.perf_counter() - started
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            self.assertEqual(len(result.matches), 12)
+            self.assertFalse(result.truncated)
+            self.assertEqual(sum(sql.startswith('SELECT *') for sql in statements), 12)
+            self.assertTrue(all('substr' not in sql for sql in statements))
+            metadata_reads = [sql for sql in statements if sql.startswith('SELECT path,size')]
+            self.assertEqual(len(metadata_reads), 2)  # exact file plus one range page
+            self.assertTrue(all('LIMIT 256' in sql for sql in metadata_reads if 'path >=' in sql))
+            self.assertLess(peak, 1024 * 1024)
+            print('\nSQLite 100000 unrelated / 12 target: baseline=%s; range=%s; '
+                  'metadata pages=1; body reads=12; peak_bytes=%d; seconds=%.6f' % (
+                      [row['detail'] for row in baseline], [row['detail'] for row in improved], peak, elapsed))
+
+    def test_keyset_batches_and_early_exit_read_only_needed_bodies(self):
+        with SQLiteBackend(metadata_batch_size=4) as backend:
+            for number in range(18):
+                backend.write('/notes/%02d.txt' % number, 'needle' if number < 3 else 'no')
+            statements = []
+            backend._conn.set_trace_callback(statements.append)
+            result = backend.grep('needle', '/notes', max_count=2)
+            self.assertTrue(result.truncated)
+            self.assertEqual(len(result.matches), 2)
+            self.assertEqual(sum(sql.startswith('SELECT *') for sql in statements), 3)
+            self.assertEqual(sum('LIMIT 4' in sql for sql in statements), 1)
+            statements.clear()
+            exact = backend.grep('needle', '/notes', max_count=3)
+            self.assertFalse(exact.truncated)
+            self.assertEqual(len(exact.matches), 3)
+            range_reads = [sql for sql in statements if 'LIMIT 4' in sql]
+            self.assertEqual(len(range_reads), 5)
+            self.assertTrue(all('path > ' in sql for sql in range_reads[1:]))
+
+    def test_root_unicode_exact_file_and_similar_prefix_glob_contract(self):
+        with SQLiteBackend(metadata_batch_size=2) as backend:
+            for path in ['/notes/a.txt', '/notes/deep/b.txt', '/notes2/c.txt', '/中文/文件.txt', '/notes']:
+                backend.write(path, 'needle')
+            self.assertEqual({m['path'] for m in backend.grep('needle', '/notes').matches},
+                             {'/notes', '/notes/a.txt', '/notes/deep/b.txt'})
+            self.assertEqual([m['path'] for m in backend.grep('needle', '/中文').matches], ['/中文/文件.txt'])
+            self.assertEqual(len(backend.grep('needle', '/').matches), 5)
+            self.assertEqual(len(backend.grep('needle', '/notes/a.txt', '*.txt').matches), 1)
+            self.assertEqual({m['path'] for m in backend.glob('**/*.txt', '/notes').matches},
+                             {'/notes/a.txt', '/notes/deep/b.txt'})
+            self.assertIsNotNone(backend.glob('../*.txt', '/notes').error)
+            self.assertIsNotNone(backend.grep('needle', '/notes', '../*.txt').error)
+            self.assertEqual(backend.grep('needle', '/absent').matches, [])
+
+
+if __name__ == '__main__':
+    unittest.main()

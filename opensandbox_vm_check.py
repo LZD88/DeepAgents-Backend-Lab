@@ -1,0 +1,172 @@
+"""Check the real sandbox adapter with fixed synthetic data and report safe evidence."""
+
+import argparse
+from contextlib import closing
+from datetime import timedelta
+import json
+import logging
+import os
+from pathlib import Path
+from time import monotonic, sleep
+
+from dotenv import dotenv_values
+from opensandbox import SandboxManagerSync
+from opensandbox.exceptions import SandboxApiException
+from opensandbox.transport import RetryPolicy
+
+from opensandboxbackend import OpenSandboxBackend, create_sandbox
+from sandbox_config import SandboxSettings, owned_sandbox
+
+
+FILE_PATH = '/tmp/lab-vm-check/paging.txt'
+PAGE_BUDGET = 64 * 1024
+LINE_COUNT = 1000
+TIMEOUT_SECONDS = 1
+UNINTERRUPTED_SECONDS = 6
+API_FAILURE_CODES = {
+    'DOCKER::SANDBOX_IMAGE_PULL_FAILED': 'sandbox_image_pull_failed',
+    'DOCKER::EGRESS_IMAGE_PULL_FAILED': 'egress_image_pull_failed',
+}
+SANDBOX_CONFIG_NAMES = (
+    'SANDBOX_DOMAIN', 'SANDBOX_API_KEY', 'SANDBOX_IMAGE',
+    'SANDBOX_TIMEOUT_SECONDS', 'SANDBOX_COMMAND_TIMEOUT_SECONDS',
+    'SANDBOX_OUTPUT_MAX_BYTES',
+)
+
+
+class CheckFailure(Exception):
+    """A fixed failure code suitable for the report."""
+
+
+def failure_code(error):
+    if isinstance(error, CheckFailure):
+        return str(error)
+    if isinstance(error, SandboxApiException):
+        return API_FAILURE_CODES.get(error.error.code, type(error).__name__)
+    return type(error).__name__
+
+
+def check_paging(backend):
+    content = '\n'.join(f'{i:04d} 中文分页 {"x" * 90}' for i in range(LINE_COUNT))
+    if backend.write(FILE_PATH, content).error:
+        raise CheckFailure('file_write_failed')
+
+    chunks, offset = [], 0
+    while offset < LINE_COUNT:
+        page = backend.read(FILE_PATH, offset=offset)
+        if (page.error or not page.file_data or page.total_lines != LINE_COUNT
+                or page.start_line != offset + 1 or not isinstance(page.end_line, int)
+                or not offset < page.end_line <= LINE_COUNT):
+            raise CheckFailure('invalid_page')
+        chunks.append(page.file_data['content'])
+        if page.next_offset is None:
+            if page.end_line != LINE_COUNT:
+                raise CheckFailure('incomplete_paging')
+            break
+        if page.next_offset != page.end_line or page.end_line == LINE_COUNT:
+            raise CheckFailure('invalid_page_cursor')
+        offset = page.next_offset
+
+    if len(chunks) < 2 or ''.join(chunks) != content:
+        raise CheckFailure('page_content_mismatch')
+    return {'bytes': len(content.encode('utf-8')), 'lines': LINE_COUNT,
+            'pages': len(chunks), 'pageBudgetBytes': PAGE_BUDGET}
+
+
+def check_timeout(backend):
+    started = monotonic()
+    result = backend.execute(
+        "command -v sleep >/dev/null && command -v touch >/dev/null && "
+        f"printf 'LAB_STARTED\\n' && sleep {UNINTERRUPTED_SECONDS} && touch /tmp/lab-vm-check/finished",
+        timeout=TIMEOUT_SECONDS,
+    )
+    elapsed = monotonic() - started
+    # Require a running command and early nonzero completion, not an API error.
+    if (result.exit_code == 0 or 'LAB_STARTED' not in result.output.splitlines()
+            or not TIMEOUT_SECONDS * 0.8 <= elapsed < UNINTERRUPTED_SECONDS):
+        raise CheckFailure('command_timeout_not_observed')
+    sleep(UNINTERRUPTED_SECONDS - elapsed + 0.5)
+    control = backend.execute("test ! -e /tmp/lab-vm-check/finished && printf 'LAB_CONTROL_OK\\n'")
+    if control.exit_code != 0 or 'LAB_CONTROL_OK' not in control.output:
+        raise CheckFailure('timed_command_continued_or_control_failed')
+    return {'limitSeconds': TIMEOUT_SECONDS, 'commandSeconds': round(elapsed, 3),
+            'exitCode': result.exit_code}
+
+
+def verify_termination(settings, sandbox_id):
+    deadline = monotonic() + 15
+    connection = settings.connection().model_copy(update={
+        'request_timeout': timedelta(seconds=3), 'retry_policy': RetryPolicy.disabled(),
+    })
+    with closing(SandboxManagerSync.create(connection_config=connection)) as manager:
+        while monotonic() < deadline:
+            try:
+                info = manager.get_sandbox_info(sandbox_id)
+            except SandboxApiException as exc:
+                if exc.status_code == 404:
+                    return 'not_found'
+                raise
+            if info.status.state.casefold() == 'terminated':
+                return 'terminated'
+            sleep(0.5)
+    raise CheckFailure('termination_unconfirmed')
+
+
+def run_vm_check(settings):
+    report = {'version': 1, 'environment': 'real_opensandbox', 'status': 'failed',
+              'steps': {}, 'cleanup': {'status': 'unconfirmed'}}
+    sandbox_id = None
+    phase = 'create'
+    started = monotonic()
+    phase_start = started
+    try:
+        with owned_sandbox(lambda: create_sandbox(settings)) as sandbox:
+            sandbox_id = sandbox.id
+            report['steps'][phase] = {'seconds': round(monotonic() - phase_start, 3)}
+            backend = OpenSandboxBackend(sandbox=sandbox, timeout=settings.command_timeout_seconds,
+                                         max_output_bytes=PAGE_BUDGET)
+            for phase, check in (('paging', check_paging), ('timeout', check_timeout)):
+                phase_start = monotonic()
+                evidence = check(backend)
+                report['steps'][phase] = {**evidence, 'seconds': round(monotonic() - phase_start, 3)}
+            phase = 'delete'
+    except (Exception, KeyboardInterrupt) as exc:
+        report['failure'] = {'phase': phase, 'code': failure_code(exc)}
+
+    if sandbox_id is not None:
+        phase_start = monotonic()
+        try:
+            observed = verify_termination(settings, sandbox_id)
+            report['cleanup'] = {'status': 'confirmed', 'observed': observed}
+        except (Exception, KeyboardInterrupt) as exc:
+            report['cleanup']['code'] = failure_code(exc)
+        report['cleanup']['verificationSeconds'] = round(monotonic() - phase_start, 3)
+    if 'failure' not in report and report['cleanup']['status'] == 'confirmed':
+        report['status'] = 'passed'
+    report['totalSeconds'] = round(monotonic() - started, 3)
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Verify a configured real OpenSandbox VM with synthetic data.')
+    parser.add_argument('--env-file', type=Path, help='Read only sandbox settings from this dotenv file.')
+    args = parser.parse_args()
+    # The report is intentionally free of SDK logs, raw exceptions, and sandbox IDs.
+    logging.disable(logging.CRITICAL)
+    try:
+        if args.env_file:
+            with args.env_file.open(encoding='utf-8-sig') as source:
+                values = dotenv_values(stream=source, interpolate=False)
+            for name in SANDBOX_CONFIG_NAMES:
+                if values.get(name):
+                    os.environ.setdefault(name, values[name])
+        report = run_vm_check(SandboxSettings.from_env())
+    except Exception as exc:
+        report = {'version': 1, 'environment': 'real_opensandbox', 'status': 'failed',
+                  'failure': {'phase': 'configuration', 'code': type(exc).__name__}}
+    print(json.dumps(report, indent=2))
+    return 0 if report['status'] == 'passed' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

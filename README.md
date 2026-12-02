@@ -7,6 +7,17 @@
 ![SQLite](https://img.shields.io/badge/SQLite-%E6%8C%81%E4%B9%85%E5%8C%96-003B57?logo=sqlite&logoColor=white)
 ![OpenSandbox](https://img.shields.io/badge/OpenSandbox-%E9%9A%94%E7%A6%BB%E6%89%A7%E8%A1%8C-7C3AED)
 
+## 使用手册
+
+本仓库有两条常用操作路径：
+
+| 要验证什么 | 操作顺序 |
+| --- | --- |
+| 本地文件契约 | 安装依赖 → 运行离线检查 → 核对分页、搜索和文件访问用例 |
+| 真实虚拟机 | 启动 VirtualBox/OpenSandbox → 运行实机验收 → 核对分页、命令限时和回收报告 |
+
+安装与命令见下方[快速开始](#快速开始)和[真实虚拟机验收](#真实虚拟机验收)。配置方式、报告字段和 SQLite 示例见[芯链采购平台使用与操作手册 · 后端实验项目](https://github.com/LZD88/ChipChain-Procurement-Agent/blob/main/docs/user-guide/README.md#后端实验项目)。
+
 ## 项目定位
 
 Agent 系统除了调用大模型，还需要在受控环境中读写文件、执行命令、保存状态，并在不同信任边界之间传递产物。本仓库将这些基础能力拆成规模小、便于检查的后端实验。
@@ -71,6 +82,20 @@ backend = SQLiteBackend("agent-files.sqlite")
 backend.write("/notes/plan.md", "# 执行计划")
 ```
 
+### 真实虚拟机验收
+
+先通过采购助手的 `start_web.py` 启动配置好的 VirtualBox/OpenSandbox 环境，再在本仓库根目录运行以下命令。命令从助手的 `.env` 读取沙箱配置，也可以使用本仓库 `.env` 和已设置的环境变量。
+
+```powershell
+python opensandbox_vm_check.py --env-file ../ChipChain-Procurement-Agent/.env
+```
+
+脚本使用真实 OpenSandbox 适配器创建一个临时沙箱。它写入固定的 1000 行合成文本，以 64 KiB 响应预算分页并核对全文。随后检查命令达到一秒限时时提前结束，并确认未产生完成标记。脚本退出前发起回收，再独立查询同一个沙箱的终止状态。
+
+标准输出是一份 JSON，记录阶段耗时、字节数、页数、超时状态和回收结果。验收失败返回非零退出码，报告只包含阶段和固定错误码或异常类型。该入口无需模型凭据，GitHub Actions 仍运行离线契约测试。
+
+2026 年 12 月 2 日在本工作区虚拟机上连续运行两次，均完整读回 108,999 字节、1000 行，分为两页。设置一秒命令限时后，两次返回码均为 `-1`，包含 SDK 与网络开销的实测返回时间约为 2.05 秒。两次均通过管理接口的 `404` 响应确认自建沙箱已回收。分页检查分别耗时 5.02 和 4.44 秒。
+
 ## 安全说明
 
 不要提交 `.env` 文件或 API 密钥。OpenSandbox 示例通过 `SANDBOX_DOMAIN` 指定服务地址，默认值为 `http://127.0.0.1:18080`，并要求配置 `SANDBOX_API_KEY`，代码中不嵌入凭据。本工作区已有的 VirtualBox/OpenSandbox 虚拟机由同级采购助手项目的 `start_web.py` 管理，请先运行该启动器。本实验项目不安装或启动 Docker Desktop，也不自行启动沙箱服务。
@@ -120,9 +145,9 @@ SQLite 的列表和 glob 查询只读取元数据。精确文件使用主键查�
 
 ```powershell
 python -m unittest discover -s tests -p "test_*.py" -v
-python -m compileall -q file_transfer.py sandbox_config.py sandbox_file_helper.py opensandboxbackend.py opensandbox_test.py sqlitebackend.py statebackend.py
+python -m compileall -q file_transfer.py sandbox_config.py sandbox_file_helper.py opensandboxbackend.py opensandbox_test.py opensandbox_vm_check.py sqlitebackend.py statebackend.py
 ```
 
-GitHub Actions 在推送和拉取请求时，使用 Linux/Windows 与 Python 3.11/3.12 运行上述检查，无需模型、沙箱或仓库密钥，也不会运行 `opensandbox_test.py`。真实冒烟验证需要手动执行该脚本，连接已配置的虚拟机。如果 Windows 运行账号没有创建符号链接的权限，对应系统测试会跳过；确定性的重解析点测试和独立的真实硬链接测试仍覆盖相应拒绝路径。
+GitHub Actions 在推送和拉取请求时，使用 Linux/Windows 与 Python 3.11/3.12 运行上述离线检查，无需模型、沙箱或仓库密钥。连接已配置的虚拟机后，可手动运行 `opensandbox_vm_check.py` 验证适配器，或运行 `opensandbox_test.py` 体验 SDK 的代码解释器。如果 Windows 运行账号没有创建符号链接的权限，对应系统测试会跳过，重解析点和实际硬链接仍由独立测试覆盖。
 
 迁移只涉及配置和 SQLite WAL 文件，不重写已存储的文件记录。数据库打开时，请将 SQLite 数据库、`-wal` 和 `-shm` 文件作为整体保留；复制备份前先关闭所有连接。回滚可继续使用同一数据库结构；已部署应用不要将受限传输工具替换为不受限制的工具。

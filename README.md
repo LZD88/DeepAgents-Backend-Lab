@@ -7,17 +7,6 @@
 ![SQLite](https://img.shields.io/badge/SQLite-%E6%8C%81%E4%B9%85%E5%8C%96-003B57?logo=sqlite&logoColor=white)
 ![OpenSandbox](https://img.shields.io/badge/OpenSandbox-%E9%9A%94%E7%A6%BB%E6%89%A7%E8%A1%8C-7C3AED)
 
-## 使用手册
-
-本仓库有两条常用操作路径：
-
-| 要验证什么 | 操作顺序 |
-| --- | --- |
-| 本地文件契约 | 安装依赖 → 运行离线检查 → 核对分页、搜索和文件访问用例 |
-| 真实虚拟机 | 启动 VirtualBox/OpenSandbox → 运行实机验收 → 核对分页、命令限时和回收报告 |
-
-安装与命令见下方[快速开始](#快速开始)和[真实虚拟机验收](#真实虚拟机验收)。配置方式、报告字段和 SQLite 示例见[芯链采购平台使用与操作手册 · 后端实验项目](https://github.com/LZD88/ChipChain-Procurement-Agent/blob/main/docs/user-guide/README.md#后端实验项目)。
-
 ## 项目定位
 
 Agent 系统除了调用大模型，还需要在受控环境中读写文件、执行命令、保存状态，并在不同信任边界之间传递产物。本仓库将这些基础能力拆成规模小、便于检查的后端实验。
@@ -55,6 +44,21 @@ flowchart LR
 - 提供与 DeepAgents 沙箱辅助能力兼容的命令执行和文件传输接口。
 - 明确网络访问策略，统一管理沙箱的创建与回收。
 - 提供可直接运行的小型示例，便于比较不同后端的取舍。
+
+## 技术栈
+
+项目使用 Python、DeepAgents 和 LangGraph 实现 Agent 后端，使用 SQLite 持久化虚拟文件，通过 OpenSandbox 隔离代码和命令执行。
+
+## 使用手册
+
+本仓库有两条常用操作路径：
+
+| 要验证什么 | 操作顺序 |
+| --- | --- |
+| 本地文件契约 | 安装依赖 → 运行离线检查 → 核对分页、搜索和文件访问用例 |
+| 真实虚拟机 | 启动 VirtualBox/OpenSandbox → 运行实机验收 → 核对分页、命令限时和回收报告 |
+
+安装与命令见下方[快速开始](#快速开始)和[真实虚拟机验收](#真实虚拟机验收)。配置方式、报告字段和 SQLite 示例见[芯链采购平台使用与操作手册 · 后端实验项目](https://github.com/LZD88/ChipChain-Procurement-Agent/blob/main/docs/user-guide/README.md#后端实验项目)。
 
 ## 快速开始
 

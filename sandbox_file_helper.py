@@ -4,11 +4,20 @@ The adapter sends this module's source plus base64 JSON data to Python in the
 sandbox. Results are complete JSON envelopes bounded *before* transmission.
 """
 import base64
+import hashlib
 import json
 import os
 import re
 import tempfile
 from datetime import datetime, timezone
+
+
+FILE_CHANGED = 'File changed; restart reading from the first page.'
+VERSION_PLACEHOLDER = '0' * 64
+
+
+def version_stat(status):
+    return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns)
 
 
 def encode(result):
@@ -33,23 +42,35 @@ def main(request):
                 'size': status.st_size,
                 'modified_at': datetime.fromtimestamp(status.st_mtime, timezone.utc).isoformat()}
 
-    def lines(name):
-        if os.path.getsize(name) > file_limit:
-            fail('File exceeds file byte limit; narrow the search or transfer a smaller file.')
+    def lines(name, *, digest=None):
         consumed = 0
-        with open(name, 'r', encoding='utf-8', newline=None) as source:
-            while True:
-                # Bound allocation even for a file consisting of one huge line.
-                line = source.readline(budget + 1)
-                if not line:
-                    return
-                line_bytes = len(line.encode('utf-8'))
-                consumed += line_bytes
+        # Preserve physical line endings for the digest and the file byte limit.
+        with open(name, 'r', encoding='utf-8', newline='' if digest is not None else None) as source:
+            initial = os.fstat(source.fileno())
+            if initial.st_size > file_limit:
+                fail('File exceeds file byte limit; narrow the search or transfer a smaller file.')
+            while line := source.readline(budget + 1):
+                raw = line.encode('utf-8')
+                consumed += len(raw)
                 if consumed > file_limit:
                     fail('File exceeds file byte limit; narrow the search or transfer a smaller file.')
-                if line_bytes > budget:
+                if digest is not None:
+                    digest.update(raw)
+                if line.endswith(('\r\n', '\r')):
+                    line = line.rstrip('\r\n') + '\n'
+                    output_bytes = len(raw) - int(raw.endswith(b'\r\n'))
+                else:
+                    output_bytes = len(raw)
+                if output_bytes > budget:
                     fail('One source line exceeds the file response byte limit; shorten the line.')
                 yield line
+            if digest is not None:
+                initial_version = version_stat(initial)
+                updated = os.fstat(source.fileno())
+                # Windows stat() and fstat() can report different ctime for the same file.
+                if (version_stat(updated) != initial_version or updated.st_ctime_ns != initial.st_ctime_ns
+                        or version_stat(os.stat(name)) != initial_version):
+                    fail(FILE_CHANGED)
 
     def files(root, depth=0):
         if depth > 128:
@@ -86,27 +107,40 @@ def main(request):
         if limit == 0:
             return {'file_data': {'content': '', 'encoding': 'utf-8'}, 'no_lines_requested': True}
         page, total, stopped = [], 0, False
-        for line in lines(path):
-            total += 1
-            if total <= offset or stopped:
-                continue
-            candidate = {'file_data': {'content': ''.join(page) + line, 'encoding': 'utf-8'},
-                         'start_line': offset + 1, 'end_line': total,
-                         'total_lines': file_limit, 'next_offset': total}
-            if len(page) >= limit or not fits(candidate):
-                if not page:
-                    fail('One source line exceeds the available response budget; shorten the line.')
-                stopped = True
-            else:
-                page.append(line)
+        digest = hashlib.sha256()
+        expected_version = request.get('expected_version')
+        try:
+            for line in lines(path, digest=digest):
+                total += 1
+                if total <= offset or stopped:
+                    continue
+                # The final page uses JSON null for next_offset (four bytes).
+                candidate = {'file_data': {'content': ''.join(page) + line, 'encoding': 'utf-8'},
+                             'start_line': offset + 1, 'end_line': total,
+                             'total_lines': file_limit, 'next_offset': max(total, 1000),
+                             'file_version': VERSION_PLACEHOLDER}
+                if len(page) >= limit or not fits(candidate):
+                    stopped = True
+                else:
+                    page.append(line)
+        except FileNotFoundError:
+            if expected_version is not None:
+                fail(FILE_CHANGED)
+            raise
+
+        version = digest.hexdigest()
+        if expected_version is not None and version != expected_version:
+            fail(FILE_CHANGED)
         if total == 0:
-            return {'file_data': {'content': '', 'encoding': 'utf-8'}}
+            return {'file_data': {'content': '', 'encoding': 'utf-8'}, 'file_version': version}
         if offset >= total:
             fail('Line offset exceeds file length (' + str(total) + ' lines).')
+        if not page:
+            fail('One source line exceeds the available response budget; shorten the line.')
         end = offset + len(page)
         return {'file_data': {'content': ''.join(page), 'encoding': 'utf-8'},
                 'total_lines': total, 'start_line': offset + 1, 'end_line': end,
-                'next_offset': end if end < total else None}
+                'next_offset': end if end < total else None, 'file_version': version}
 
     if operation in ('ls', 'glob'):
         result = {'entries' if operation == 'ls' else 'matches': []}

@@ -26,10 +26,14 @@ class FileResponseTests(unittest.TestCase):
         content = '\n'.join(['x' * 107] * 1000)
         self.assertEqual(len(content.encode()), 107999)
         self.assertIsNone(self.backend.write('/large.txt', content).error)
-        offset, pages = 0, []
+        offset, pages, version = 0, [], None
         while True:
-            result = self.backend.read('/large.txt', offset, 2000)
+            result = self.backend.read('/large.txt', offset, 2000, expected_version=version)
             self.assertIsNone(result.error)
+            if version is None:
+                self.assertRegex(result.file_version, r'^[0-9a-f]{64}$')
+                version = result.file_version
+            self.assertEqual(result.file_version, version)
             self.assertEqual(result.total_lines, 1000)
             self.assertEqual(result.start_line, offset + 1)
             pages.append(result.file_data['content'])
@@ -39,6 +43,30 @@ class FileResponseTests(unittest.TestCase):
             offset = result.next_offset
         self.assertGreater(len(pages), 1)
         self.assertEqual(''.join(pages), content)
+        self.assert_wire_bounded()
+
+    def test_async_continuation_rejects_a_file_edited_after_the_first_page(self):
+        path = '/changing.txt'
+        self.assertIsNone(self.backend.write(path, 'old\nsecond\nthird').error)
+        first = self.backend.read(path, limit=1)
+        self.assertIsNone(first.error)
+        self.assertIsNotNone(first.file_version)
+        self.assertEqual(first.next_offset, 1)
+
+        # Change content without changing the file size or the number of lines.
+        self.assertIsNone(self.backend.edit(path, 'old', 'new').error)
+        stale = asyncio.run(self.backend.aread(
+            path, offset=first.next_offset, limit=1, expected_version=first.file_version,
+        ))
+        self.assertIn('File changed', stale.error)
+        self.assertIn('first page', stale.error)
+        self.assertIsNone(stale.file_data)
+        self.assertIsNone(stale.next_offset)
+
+        restarted = self.backend.read(path, limit=1)
+        self.assertIsNone(restarted.error)
+        self.assertNotEqual(first.file_version, restarted.file_version)
+        self.assertEqual(restarted.file_data['content'], 'new\n')
         self.assert_wire_bounded()
 
     def test_grep_original_505_of_1000_counterexample_reports_truncation(self):

@@ -127,11 +127,13 @@ python opensandbox_vm_check.py --env-file ../ChipChain-Procurement-Agent/.env
 
 | 操作 | 限制与后续读取方式 |
 | --- | --- |
-| `read(path, offset=0, limit=2000)` | 只返回响应预算内可完整容纳的源文件行，并提供 `start_line`、`end_line`、`total_lines` 和 `next_offset`。使用 `next_offset` 继续读取，直到其值为 `None`；受预算限制时，一页可能少于 `limit` 行。偏移量从 0 开始。 |
+| `read(path, offset=0, limit=2000, *, expected_version=None)` | 返回响应预算内的完整行，以及 `start_line`、`end_line`、`total_lines`、`next_offset` 和内容版本 `file_version`。续读时把上一页的 `next_offset` 和 `file_version` 分别传给 `offset` 和 `expected_version`。版本变更时从第一页重读。偏移量从 0 开始，`next_offset=None` 表示读完。 |
 | 超长行或二进制读取 | 单行无法容纳、文本不是 UTF-8，或文件超过字节上限时，返回大小受限的明确错误，不会把半行内容当作成功结果。为统计总行数，扫描过程也可能因请求窗口之外的超长行而拒绝读取。 |
 | `grep` | 按字面文本搜索，同时受 `max_count` 和序列化响应字节数限制。发现额外一条匹配时标记 `truncated=True`；恰好达到数量上限且没有遗漏时仍视为完整结果。单条匹配行无法容纳时返回明确错误，不返回部分成功结果。跳过二进制文件；文本文件或单行超限时明确报错。 |
 | `ls` / `glob` | 对应 SDK 结果类型没有截断或续读字段。结果集合或单个条目无法容纳时，返回大小受限的错误，提示缩小目录或匹配范围，不会静默返回不完整列表。 |
 | `write` / `edit` | 写入内容和编辑后的文件均受文件字节上限约束，默认 5 MiB。辅助脚本内联请求数据，包括路径、搜索模式和替换文本，上限为 32 KiB，以限制 Shell 调用大小；更大的替换需拆分为较小编辑。修改前检查确认响应是否可容纳；修改后若传输失败，会提示先检查文件再重试，不自动重试写入或编辑。 |
+
+`aread` 支持同样的版本参数。OpenSandbox 对原始 UTF-8 内容计算 SHA-256，返回文本仍统一使用 LF 换行。DeepAgents 内置 `read_file` 沿用原接口，连续分页要由调用方主动传入版本。
 
 远端递归深度上限为 128 层，不进入符号链接目录；长时间遍历仍受普通命令超时约束。文件辅助脚本不会改变独立的宿主导入/导出目录、链接拒绝、文件大小和覆盖策略。
 

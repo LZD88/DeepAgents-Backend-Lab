@@ -51,14 +51,17 @@ def check_paging(backend):
     if backend.write(FILE_PATH, content).error:
         raise CheckFailure('file_write_failed')
 
-    chunks, offset = [], 0
+    chunks, offset, version = [], 0, None
     while offset < LINE_COUNT:
-        page = backend.read(FILE_PATH, offset=offset)
-        if (page.error or not page.file_data or page.total_lines != LINE_COUNT
+        page = backend.read(FILE_PATH, offset=offset, expected_version=version)
+        if (page.error or not page.file_data or not page.file_version
+                or (version is not None and page.file_version != version)
+                or page.total_lines != LINE_COUNT
                 or page.start_line != offset + 1 or not isinstance(page.end_line, int)
                 or not offset < page.end_line <= LINE_COUNT):
             raise CheckFailure('invalid_page')
         chunks.append(page.file_data['content'])
+        version = page.file_version
         if page.next_offset is None:
             if page.end_line != LINE_COUNT:
                 raise CheckFailure('incomplete_paging')
@@ -69,8 +72,13 @@ def check_paging(backend):
 
     if len(chunks) < 2 or ''.join(chunks) != content:
         raise CheckFailure('page_content_mismatch')
+    if backend.edit(FILE_PATH, '0000 中文分页', '0000 更新分页').error:
+        raise CheckFailure('page_version_edit_failed')
+    stale = backend.read(FILE_PATH, offset=1, expected_version=version)
+    if not stale.error or 'first page' not in stale.error or stale.file_data is not None:
+        raise CheckFailure('stale_page_version_accepted')
     return {'bytes': len(content.encode('utf-8')), 'lines': LINE_COUNT,
-            'pages': len(chunks), 'pageBudgetBytes': PAGE_BUDGET}
+            'pages': len(chunks), 'pageBudgetBytes': PAGE_BUDGET, 'stalePageRejected': True}
 
 
 def check_timeout(backend):

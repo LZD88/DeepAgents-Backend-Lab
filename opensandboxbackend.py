@@ -1,6 +1,7 @@
 """OpenSandbox sandbox backend implementation."""
 
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import timedelta
 import asyncio
 import base64
@@ -8,6 +9,7 @@ import inspect
 import json
 import os
 from pathlib import PurePosixPath
+import re
 import shlex
 from uuid import uuid4
 
@@ -34,6 +36,11 @@ from opensandbox.models.execd import RunCommandOpts
 from langchain_core.tools import tool
 from file_transfer import TransferDenied
 from sandbox_config import SandboxSettings, owned_sandbox, transfer_policy
+
+@dataclass
+class VersionedReadResult(ReadResult):
+    file_version: str | None = None
+
 
 class OpenSandboxBackend(BaseSandbox):
     """OpenSandbox implementation conforming to SandboxBackendProtocol.
@@ -194,10 +201,18 @@ class OpenSandboxBackend(BaseSandbox):
     def ls(self, path: str) -> LsResult:
         return self._file_operation('ls', path, LsResult)
 
-    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
+    def read(
+        self, file_path: str, offset: int = 0, limit: int = 2000, *, expected_version: str | None = None,
+    ) -> VersionedReadResult:
         if not isinstance(offset, int) or not isinstance(limit, int):
-            return ReadResult(error='Read offset and limit must be integers.')
-        return self._file_operation('read', file_path, ReadResult, offset=offset, limit=limit)
+            return VersionedReadResult(error='Read offset and limit must be integers.')
+        if expected_version is not None and (
+            not isinstance(expected_version, str) or re.fullmatch(r'[0-9a-f]{64}', expected_version) is None
+        ):
+            return VersionedReadResult(error='Invalid file version; pass the version from the previous page.')
+        return self._file_operation(
+            'read', file_path, VersionedReadResult, offset=offset, limit=limit, expected_version=expected_version,
+        )
 
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
         try:
@@ -257,8 +272,12 @@ class OpenSandboxBackend(BaseSandbox):
     async def als(self, path: str) -> LsResult:
         return await self._async_file(self.ls, LsResult, path)
 
-    async def aread(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
-        return await self._async_file(self.read, ReadResult, file_path, offset, limit)
+    async def aread(
+        self, file_path: str, offset: int = 0, limit: int = 2000, *, expected_version: str | None = None,
+    ) -> VersionedReadResult:
+        return await self._async_file(
+            self.read, VersionedReadResult, file_path, offset, limit, expected_version=expected_version,
+        )
 
     async def awrite(self, file_path: str, content: str) -> WriteResult:
         return await self._async_file(self.write, WriteResult, file_path, content, mutation=True)

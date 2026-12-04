@@ -1,4 +1,5 @@
 """Common file contract; no model/server. Sandbox transport executes SDK fixture scripts locally."""
+import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -128,6 +129,38 @@ class BackendContractTests(unittest.TestCase):
             with SQLiteBackend(database) as backend:
                 self.assertIn('gamma', backend.read('/notes/plan.txt').file_data['content'])
                 self.assertIsNotNone(backend.write('/notes/plan.txt', 'overwrite').error)
+
+    def test_sqlite_continuation_detects_edits_from_another_connection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = str(Path(directory) / 'files.db')
+            with SQLiteBackend(database) as reader, SQLiteBackend(database) as writer:
+                path = '/notes/paged.txt'
+                self.assertIsNone(writer.write(path, 'old\nsecond\nthird').error)
+                first = reader.read(path, limit=1)
+                self.assertIsNone(first.error)
+                self.assertRegex(first.file_version, r'^[0-9a-f]{64}$')
+                self.assertEqual(first.next_offset, 1)
+
+                second = asyncio.run(reader.aread(
+                    path, offset=first.next_offset, limit=1, expected_version=first.file_version,
+                ))
+                self.assertIsNone(second.error)
+                self.assertEqual(second.file_version, first.file_version)
+                self.assertEqual(second.file_data['content'], 'second\n')
+
+                self.assertIsNone(writer.edit(path, 'old', 'new').error)
+                stale = reader.read(
+                    path, offset=first.next_offset, limit=1, expected_version=first.file_version,
+                )
+                self.assertIn('File changed', stale.error)
+                self.assertIn('first page', stale.error)
+                self.assertIsNone(stale.file_data)
+                self.assertIsNone(stale.next_offset)
+
+                restarted = reader.read(path, limit=1)
+                self.assertIsNone(restarted.error)
+                self.assertNotEqual(restarted.file_version, first.file_version)
+                self.assertEqual(restarted.file_data['content'], 'new\n')
 
     def test_opensandbox_adapter_against_fake_transport(self):
         with tempfile.TemporaryDirectory() as directory:

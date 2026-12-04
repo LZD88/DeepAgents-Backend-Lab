@@ -141,6 +141,8 @@ python opensandbox_vm_check.py --env-file ../ChipChain-Procurement-Agent/.env
 
 ## SQLite 搜索与接口契约验证
 
+SQLite 的 `read` 和 `aread` 也支持 `expected_version`。连续读取时传入上一页的 `next_offset` 与 `file_version`。文件版本由同一次查询取到的正文计算，其他连接修改文件后，旧版本续页会提示从第一页重读。已有 SQLite 文件无需迁移。
+
 SQLite 的列表和 glob 查询只读取元数据。精确文件使用主键查询；目录后代使用二进制排序下的半开区间 `[directory + '/', directory + '0')`，因此 `/notes` 不会包含 `/notes2`，Unicode 目录名也遵循同样规则。元数据默认按路径游标分批读取，每批 256 条，可通过 `metadata_batch_size` 配置为 1–4096。Grep 先按目录和 glob 筛选，再逐个读取匹配文件正文，发现额外匹配、足以确认结果被截断时即停止。Glob 只保留匹配项的元数据，用于按修改时间排序；返回结果和列表所需的内存仍与输出规模成正比。根目录或宽范围查询仍需遍历所选元数据和正文，这不是全文索引。
 
 搜索在元数据分页和正文读取之间释放连接锁。并发创建或编辑时，只尽力保证逐文件读取，不承诺跨文件快照；新插入且排序位于当前路径游标之前的文件，可能不会出现在本次搜索中。`BEGIN IMMEDIATE` 配合 WAL 和 5 秒忙等待超时，保护独立 SQLite 连接之间的“读取—修改—写入”。使用后调用 `close()`，或使用 `with SQLiteBackend(path) as backend:`。同一数据库中的文件仍然共享，需要隔离时应选择不同数据库。查询计划和独立环境下的 100,000 条路径测量结果见 [后端完整性验证记录](docs/backend-integrity-validation.md)。

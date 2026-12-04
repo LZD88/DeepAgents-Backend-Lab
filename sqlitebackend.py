@@ -1,3 +1,5 @@
+import asyncio
+import hashlib
 import sqlite3
 from datetime import datetime
 from threading import RLock
@@ -5,13 +7,15 @@ from typing import Optional
 
 from deepagents.backends.protocol import (
     BackendProtocol, WriteResult, EditResult, FileInfo,
-    LsResult, ReadResult, GrepResult, GlobResult,
+    LsResult, GrepResult, GlobResult,
 )
 from deepagents.backends.utils import (
     InvalidGlobPatternError,
     _normalize_path, _relative_to_root, compile_grep_include_glob,
     grep_matches_from_files, perform_string_replacement, slice_read_response,
 )
+
+from file_read import INVALID_FILE_VERSION, VersionedReadResult, valid_file_version
 
 
 class SQLiteBackend(BackendProtocol):
@@ -113,16 +117,36 @@ class SQLiteBackend(BackendProtocol):
                 ))
         return LsResult(entries=sorted(result, key=lambda item: item["path"]))
 
-    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
+    def read(
+        self, file_path: str, offset: int = 0, limit: int = 2000, *, expected_version: str | None = None,
+    ) -> VersionedReadResult:
+        if not valid_file_version(expected_version):
+            return VersionedReadResult(error=INVALID_FILE_VERSION)
         row = self._get_file(file_path)
+        changed = 'File changed; restart reading from the first page.'
         if row is None:
-            return ReadResult(error=f"File '{file_path}' not found")
-        # 返回未添加行号的原文；行号与显示格式由新版中间件处理。
-        return slice_read_response(
-            {"content": row["content"], "encoding": "utf-8",
-             "modified_at": row["modified_at"]},
+            return VersionedReadResult(error=changed if expected_version is not None else f"File '{file_path}' not found")
+
+        # Hash and paginate the same committed row, even if another connection edits it now.
+        content = row["content"]
+        version = None
+        if limit > 0 or expected_version is not None:
+            version = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            if expected_version is not None and version != expected_version:
+                return VersionedReadResult(error=changed)
+
+        page = slice_read_response(
+            {"content": content, "encoding": "utf-8", "modified_at": row["modified_at"]},
             offset, limit,
         )
+        if page.error is not None or page.no_lines_requested:
+            version = None
+        return VersionedReadResult(**vars(page), file_version=version)
+
+    async def aread(
+        self, file_path: str, offset: int = 0, limit: int = 2000, *, expected_version: str | None = None,
+    ) -> VersionedReadResult:
+        return await asyncio.to_thread(self.read, file_path, offset, limit, expected_version=expected_version)
 
     def write(self, file_path: str, content: str) -> WriteResult:
         with self._lock, self._conn:

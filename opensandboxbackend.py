@@ -1,7 +1,6 @@
 """OpenSandbox sandbox backend implementation."""
 
 from contextlib import closing
-from dataclasses import dataclass
 from datetime import timedelta
 import asyncio
 import base64
@@ -9,7 +8,6 @@ import inspect
 import json
 import os
 from pathlib import PurePosixPath
-import re
 import shlex
 from uuid import uuid4
 
@@ -23,7 +21,7 @@ from deepagents.backends.protocol import (
     ExecuteResponse,
     FileDownloadResponse,
     FileUploadResponse,
-    LsResult, ReadResult, GrepResult, GlobResult, WriteResult, EditResult,
+    LsResult, GrepResult, GlobResult, WriteResult, EditResult,
 )
 from deepagents.backends.utils import compile_grep_include_glob, InvalidGlobPatternError
 from wcmatch import glob as wcglob
@@ -34,13 +32,9 @@ from opensandbox.models import NetworkPolicy, NetworkRule, WriteEntry
 from opensandbox.models.execd import RunCommandOpts
 
 from langchain_core.tools import tool
+from file_read import INVALID_FILE_VERSION, VersionedReadResult, valid_file_version
 from file_transfer import TransferDenied
 from sandbox_config import SandboxSettings, owned_sandbox, transfer_policy
-
-@dataclass
-class VersionedReadResult(ReadResult):
-    file_version: str | None = None
-
 
 class OpenSandboxBackend(BaseSandbox):
     """OpenSandbox implementation conforming to SandboxBackendProtocol.
@@ -206,10 +200,8 @@ class OpenSandboxBackend(BaseSandbox):
     ) -> VersionedReadResult:
         if not isinstance(offset, int) or not isinstance(limit, int):
             return VersionedReadResult(error='Read offset and limit must be integers.')
-        if expected_version is not None and (
-            not isinstance(expected_version, str) or re.fullmatch(r'[0-9a-f]{64}', expected_version) is None
-        ):
-            return VersionedReadResult(error='Invalid file version; pass the version from the previous page.')
+        if not valid_file_version(expected_version):
+            return VersionedReadResult(error=INVALID_FILE_VERSION)
         return self._file_operation(
             'read', file_path, VersionedReadResult, offset=offset, limit=limit, expected_version=expected_version,
         )

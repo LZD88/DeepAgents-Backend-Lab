@@ -67,7 +67,11 @@ def edit_lock(path):
     except Exception:
         os.close(descriptor)
         raise
-    lock = os.fdopen(descriptor, 'a+b')
+    try:
+        lock = os.fdopen(descriptor, 'a+b')
+    except Exception:
+        os.close(descriptor)
+        raise
     # Keep the lock file in place so a waiter always opens the same inode.
     # Closing the descriptor releases the lock even if the process is stopped.
     with lock:

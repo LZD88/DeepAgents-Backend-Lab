@@ -50,7 +50,7 @@ def edit_lock(path):
         if directory_status.st_uid != os.geteuid():
             raise ValueError('Edit lock directory must be owned by the current user.')
         if stat.S_IMODE(directory_status.st_mode) & 0o077:
-            raise ValueError('Edit lock directory must not be accessible by other users.')
+            raise ValueError(f'Edit lock directory must not be accessible by other users: {lock_dir}')
 
     lock_path = os.path.join(lock_dir, hashlib.sha256(os.fsencode(key)).hexdigest())
     flags = (os.O_RDWR | os.O_CREAT | getattr(os, 'O_BINARY', 0) |
@@ -83,7 +83,7 @@ def edit_lock(path):
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
             if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                raise ValueError('Unable to acquire the edit lock; the file was not edited.') from None
+                raise ValueError('Unable to acquire the edit lock; the file was not edited.') from error
             raise ValueError('Another edit is in progress; read the file again before retrying.') from None
         yield
 

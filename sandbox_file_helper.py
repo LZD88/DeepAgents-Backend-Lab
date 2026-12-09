@@ -4,12 +4,20 @@ The adapter sends this module's source plus base64 JSON data to Python in the
 sandbox. Results are complete JSON envelopes bounded *before* transmission.
 """
 import base64
+from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 from datetime import datetime, timezone
+
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
 
 
 FILE_CHANGED = 'File changed; restart reading from the first page.'
@@ -22,6 +30,58 @@ def version_stat(status):
 
 def encode(result):
     return json.dumps({'version': 1, 'result': result}, ensure_ascii=False, separators=(',', ':'))
+
+
+@contextmanager
+def edit_lock(path):
+    # The lock represents the directory entry, which survives os.replace.
+    # Resolve aliases of the parent without following the final entry itself.
+    directory = os.path.realpath(os.path.dirname(path))
+    key = os.path.normcase(os.path.join(directory, os.path.basename(path)))
+    user_suffix = '' if os.name == 'nt' else '-' + str(os.geteuid())
+    lock_dir = os.path.join(tempfile.gettempdir(), 'deepagents-lab-edit-locks' + user_suffix)
+    os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+    if os.path.islink(lock_dir):
+        raise ValueError('Edit lock directory must not be a symbolic link.')
+    directory_status = os.stat(lock_dir, follow_symlinks=False)
+    if not stat.S_ISDIR(directory_status.st_mode):
+        raise ValueError('Edit lock directory is not a usable directory.')
+    if os.name != 'nt':
+        if directory_status.st_uid != os.geteuid():
+            raise ValueError('Edit lock directory must be owned by the current user.')
+        if stat.S_IMODE(directory_status.st_mode) & 0o077:
+            raise ValueError('Edit lock directory must not be accessible by other users.')
+
+    lock_path = os.path.join(lock_dir, hashlib.sha256(os.fsencode(key)).hexdigest())
+    flags = (os.O_RDWR | os.O_CREAT | getattr(os, 'O_BINARY', 0) |
+             getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0))
+    descriptor = os.open(lock_path, flags, 0o600)
+    try:
+        lock_status = os.fstat(descriptor)
+        if not stat.S_ISREG(lock_status.st_mode):
+            raise ValueError('Edit lock path is not a regular file.')
+        if os.name != 'nt':
+            if lock_status.st_uid != os.geteuid():
+                raise ValueError('Edit lock file must be owned by the current user.')
+            os.fchmod(descriptor, 0o600)
+    except Exception:
+        os.close(descriptor)
+        raise
+    lock = os.fdopen(descriptor, 'a+b')
+    # Keep the lock file in place so a waiter always opens the same inode.
+    # Closing the descriptor releases the lock even if the process is stopped.
+    with lock:
+        try:
+            if os.name == 'nt':
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                raise ValueError('Unable to acquire the edit lock; the file was not edited.') from None
+            raise ValueError('Another edit is in progress; read the file again before retrying.') from None
+        yield
 
 
 def main(request):
@@ -195,44 +255,45 @@ def main(request):
         old, new = request['old'], request['new']
         if not old:
             fail('old_string must not be empty.')
-        if os.path.getsize(path) > file_limit:
-            fail('File exceeds file byte limit.')
-        with open(path, 'rb') as source:
-            original = source.read(file_limit + 1)
-        if len(original) > file_limit:
-            fail('File exceeds file byte limit.')
-        content = original.decode('utf-8')
-        variants = [(old, new), (old.replace('\r\n', '\n').replace('\n', '\r\n'), new.replace('\r\n', '\n').replace('\n', '\r\n')),
-                    (old.replace('\r\n', '\n'), new.replace('\r\n', '\n'))]
-        for before, after in variants:
-            occurrences = content.count(before)
-            if occurrences:
-                break
-        if not occurrences:
-            fail('String not found in file; check exact content and EOF newline.')
-        if occurrences > 1 and not request['replace_all']:
-            fail('String appears multiple times; use replace_all=True or provide unique context.')
-        result = {'path': path.replace(os.sep, '/'), 'occurrences': occurrences}
-        if not fits(result):
-            fail('Edit acknowledgement exceeds response limit; file was not edited.')
-        projected_bytes = (len(content.encode('utf-8')) + occurrences *
-                           (len(after.encode('utf-8')) - len(before.encode('utf-8'))))
-        if projected_bytes > file_limit:
-            fail('Edited file exceeds file byte limit; file was not edited.')
-        updated = content.replace(before, after)
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='',
-                                             dir=os.path.dirname(path), delete=False) as target:
-                temporary = target.name
-                target.write(updated)
-            os.chmod(temporary, os.stat(path).st_mode & 0o777)
-            os.replace(temporary, path)
+        with edit_lock(path):
+            if os.path.getsize(path) > file_limit:
+                fail('File exceeds file byte limit.')
+            with open(path, 'rb') as source:
+                original = source.read(file_limit + 1)
+            if len(original) > file_limit:
+                fail('File exceeds file byte limit.')
+            content = original.decode('utf-8')
+            variants = [(old, new), (old.replace('\r\n', '\n').replace('\n', '\r\n'), new.replace('\r\n', '\n').replace('\n', '\r\n')),
+                        (old.replace('\r\n', '\n'), new.replace('\r\n', '\n'))]
+            for before, after in variants:
+                occurrences = content.count(before)
+                if occurrences:
+                    break
+            if not occurrences:
+                fail('String not found in file; check exact content and EOF newline.')
+            if occurrences > 1 and not request['replace_all']:
+                fail('String appears multiple times; use replace_all=True or provide unique context.')
+            result = {'path': path.replace(os.sep, '/'), 'occurrences': occurrences}
+            if not fits(result):
+                fail('Edit acknowledgement exceeds response limit; file was not edited.')
+            projected_bytes = (len(content.encode('utf-8')) + occurrences *
+                               (len(after.encode('utf-8')) - len(before.encode('utf-8'))))
+            if projected_bytes > file_limit:
+                fail('Edited file exceeds file byte limit; file was not edited.')
+            updated = content.replace(before, after)
             temporary = None
-        finally:
-            if temporary is not None:
-                os.unlink(temporary)
-        return result
+            try:
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='',
+                                                 dir=os.path.dirname(path), delete=False) as target:
+                    temporary = target.name
+                    target.write(updated)
+                os.chmod(temporary, os.stat(path).st_mode & 0o777)
+                os.replace(temporary, path)
+                temporary = None
+            finally:
+                if temporary is not None:
+                    os.unlink(temporary)
+            return result
     fail('Unsupported file operation.')
 
 

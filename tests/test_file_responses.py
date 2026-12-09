@@ -1,12 +1,17 @@
 """Structured file transport regressions; executes the real trusted helper."""
 import json
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from opensandboxbackend import OpenSandboxBackend
+from sandbox_file_helper import main as file_operation
 from test_backend_contract import FakeSandbox
 
 
@@ -176,6 +181,38 @@ class FileResponseTests(unittest.TestCase):
             self.assertEqual(len((await self.backend.aglob('*.txt', '/nested')).matches), 1)
         asyncio.run(exercise())
         self.assert_wire_bounded()
+
+    def test_edit_contention_is_reported_across_helper_processes(self):
+        self.assertIsNone(self.backend.write('/shared.txt', 'A B').error)
+        target = self.sandbox.target('/shared.txt')
+        independent = OpenSandboxBackend(sandbox=FakeSandbox(self.directory.name))
+        replacing, release = Event(), Event()
+        replace = os.replace
+
+        def delayed_replace(source, destination):
+            replacing.set()
+            if not release.wait(timeout=10):
+                raise TimeoutError('fixture did not resume the edit')
+            return replace(source, destination)
+
+        request = {'operation': 'edit', 'path': str(target), 'budget': 65536,
+                   'file_limit': 1024, 'old': 'A', 'new': 'alpha', 'replace_all': False}
+        # Pause an actual edit before its atomic replacement. The sync and
+        # async calls each start their own process against that same entry.
+        with ThreadPoolExecutor(max_workers=1) as executor, patch('sandbox_file_helper.os.replace', delayed_replace):
+            first = executor.submit(file_operation, request)
+            try:
+                self.assertTrue(replacing.wait(timeout=5))
+                sync_result = self.backend.edit('/shared.txt', 'A', 'lost')
+                async_result = asyncio.run(independent.aedit('/./shared.txt', 'B', 'beta'))
+                self.assertIn('Another edit is in progress', sync_result.error)
+                self.assertIn('Another edit is in progress', async_result.error)
+                self.assertEqual(target.read_text(encoding='utf-8'), 'A B')
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=5)['occurrences'], 1)
+        self.assertIsNone(asyncio.run(independent.aedit('/shared.txt', 'B', 'beta')).error)
+        self.assertEqual(target.read_text(encoding='utf-8'), 'alpha beta')
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
-deepagents==0.7.18
+deepagents==0.7.46
 langchain>=1.0,<2.0
 langchain-openai>=1.0,<2.0
 langgraph>=1.0,<2.0

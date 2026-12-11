@@ -5,6 +5,20 @@ on:
 permissions:
   contents: read
 jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pip_audit -r requirements.txt --progress-spinner off
   contracts:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -17,7 +31,6 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
-      - run: python -m pip install -r requirements.txt pip-audit
-      - run: pip-audit -r requirements.txt --progress-spinner off
+      - run: python -m pip install -r requirements.txt
       - run: python -m unittest discover -s tests -p "test_*.py" -v
       - run: python -m compileall -q file_transfer.py sandbox_config.py sandbox_file_helper.py opensandboxbackend.py opensandbox_test.py opensandbox_vm_check.py sqlitebackend.py statebackend.py

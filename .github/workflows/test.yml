@@ -22,8 +22,10 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
+            requirements-audit.txt
       - run: python -m pip install -r requirements-audit.txt
       - run: python -m pip_audit -r requirements-dev.txt --strict --progress-spinner off
+  # 定时任务只跑依赖审计；跨平台契约矩阵由 push/PR 覆盖。
   contracts:
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}

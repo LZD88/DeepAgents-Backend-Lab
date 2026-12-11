@@ -2,6 +2,8 @@ name: Backend contracts
 on:
   push:
   pull_request:
+  schedule:
+    - cron: '0 3 * * 1'
 permissions:
   contents: read
 concurrency:
@@ -20,8 +22,8 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
-      - run: python -m pip install pip-audit==2.10.1
-      - run: python -m pip_audit -r requirements.txt --strict --progress-spinner off
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pip_audit -r requirements-dev.txt --strict --progress-spinner off
   contracts:
     runs-on: ${{ matrix.os }}
     strategy:

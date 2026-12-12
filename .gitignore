@@ -14,3 +14,4 @@ __pycache__/
 .vscode/
 .DS_Store
 agent_workspace/
+vm-evidence*.json

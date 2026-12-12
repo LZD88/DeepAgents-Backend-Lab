@@ -2,12 +2,15 @@
 
 import argparse
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
 from pathlib import Path
+import subprocess
+import sys
 from time import monotonic, sleep
+from uuid import uuid4
 
 from dotenv import dotenv_values
 from opensandbox import SandboxManagerSync
@@ -120,8 +123,46 @@ def verify_termination(settings, sandbox_id):
     raise CheckFailure('termination_unconfirmed')
 
 
+def current_commit(root=None):
+    root = Path(root or __file__).resolve().parent
+    result = subprocess.run(
+        ['git', '-C', str(root), 'rev-parse', '--verify', 'HEAD'], capture_output=True, text=True,
+        encoding='utf-8', errors='replace', check=False,
+    )
+    value = result.stdout.strip().lower()
+    if result.returncode != 0 or len(value) != 40 or any(char not in '0123456789abcdef' for char in value):
+        raise RuntimeError('git commit unavailable')
+    return value
+
+
+def atomic_write_json(path, payload):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f'.{target.name}.{os.getpid()}.{uuid4().hex}.tmp')
+    try:
+        with temporary.open('x', encoding='utf-8') as output:
+            json.dump(payload, output, ensure_ascii=False, indent=2)
+            output.write('\n')
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, target)
+        # Windows does not expose directory handles for fsync; the file itself was
+        # flushed before os.replace, which is atomic on NTFS. POSIX should also sync
+        # the directory so the rename survives a host crash.
+        if os.name != 'nt':
+            directory = os.open(target.parent, os.O_RDONLY)
+            try: os.fsync(directory)
+            finally: os.close(directory)
+    finally:
+        try: temporary.unlink()
+        except FileNotFoundError: pass
+
+
 def run_vm_check(settings):
-    report = {'version': 1, 'environment': 'real_opensandbox', 'status': 'failed',
+    report = {'schemaVersion': 'lab-vm-evidence/v1', 'version': 1,
+              'commitSha': current_commit(),
+              'createdAt': datetime.now(timezone.utc).isoformat(),
+              'environment': 'real_opensandbox', 'status': 'failed',
               'steps': {}, 'cleanup': {'status': 'unconfirmed'}}
     sandbox_id = None
     phase = 'create'
@@ -158,10 +199,13 @@ def run_vm_check(settings):
 def main():
     parser = argparse.ArgumentParser(description='Verify a configured real OpenSandbox VM with synthetic data.')
     parser.add_argument('--env-file', type=Path, help='Read only sandbox settings from this dotenv file.')
+    parser.add_argument('--output', type=Path, help='Atomically save the evidence JSON to this path.')
     args = parser.parse_args()
     # The report is intentionally free of SDK logs, raw exceptions, and sandbox IDs.
     logging.disable(logging.CRITICAL)
+    commit_sha = None
     try:
+        commit_sha = current_commit()
         if args.env_file:
             with args.env_file.open(encoding='utf-8-sig') as source:
                 values = dotenv_values(stream=source, interpolate=False)
@@ -170,10 +214,21 @@ def main():
                     os.environ.setdefault(name, values[name])
         report = run_vm_check(SandboxSettings.from_env())
     except Exception as exc:
-        report = {'version': 1, 'environment': 'real_opensandbox', 'status': 'failed',
+        report = {'schemaVersion': 'lab-vm-evidence/v1', 'version': 1,
+                  'commitSha': commit_sha or '', 'createdAt': datetime.now(timezone.utc).isoformat(),
+                  'environment': 'real_opensandbox', 'status': 'failed',
                   'failure': {'phase': 'configuration', 'code': type(exc).__name__}}
+    write_failed = False
+    if args.output:
+        try:
+            if not report.get('commitSha'):
+                raise OSError('commit unavailable')
+            atomic_write_json(args.output, report)
+        except OSError:
+            write_failed = True
+            print('证据写入失败：无法确认当前提交或原子落盘失败，原文件未被部分覆盖。', file=sys.stderr)
     print(json.dumps(report, indent=2))
-    return 0 if report['status'] == 'passed' else 1
+    return 0 if report['status'] == 'passed' and not write_failed else 1
 
 
 if __name__ == '__main__':

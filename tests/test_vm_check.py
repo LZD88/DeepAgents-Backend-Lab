@@ -1,6 +1,7 @@
 """Exercise check orchestration offline without counting it as VM evidence."""
 
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -8,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from opensandbox.exceptions import SandboxApiException
 
-from opensandbox_vm_check import CheckFailure, check_paging, check_timeout, run_vm_check, verify_termination
+from opensandbox_vm_check import CheckFailure, atomic_write_json, check_paging, check_timeout, run_vm_check, verify_termination
 from opensandboxbackend import OpenSandboxBackend
 from sandbox_config import SandboxSettings
 from test_backend_contract import FakeSandbox
@@ -58,6 +59,15 @@ class VmCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(CheckFailure, 'command_timeout_not_observed'):
             check_timeout(backend)
         self.assertEqual(backend.execute.call_count, 1)
+
+    def test_atomic_evidence_write_leaves_no_partial_file_on_replace_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'vm-evidence.json'
+            with patch('opensandbox_vm_check.os.replace', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    atomic_write_json(target, {'status': 'passed'})
+            self.assertFalse(target.exists())
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
 
 if __name__ == '__main__':

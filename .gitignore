@@ -15,3 +15,7 @@ __pycache__/
 .DS_Store
 agent_workspace/
 vm-evidence*.json
+vm-evidence*.sig
+.vm-evidence*.bundles/
+vm-evidence-private*.pem
+.vm-evidence-private*.pem

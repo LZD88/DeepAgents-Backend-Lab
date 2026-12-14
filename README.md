@@ -91,17 +91,25 @@ backend.write("/notes/plan.md", "# 执行计划")
 先通过采购助手的 `start_web.py` 启动配置好的 VirtualBox/OpenSandbox 环境，再在本仓库根目录运行以下命令。命令从助手的 `.env` 读取沙箱配置，也可以使用本仓库 `.env` 和已设置的环境变量。
 
 ```powershell
-python opensandbox_vm_check.py --env-file ../ChipChain-Procurement-Agent/.env --output vm-evidence.json
-python scripts/verify_vm_evidence.py vm-evidence.json
+python opensandbox_vm_check.py --env-file ../ChipChain-Procurement-Agent/.env --output vm-evidence.current.json --signing-key C:\secure\vm-evidence-private.pem
+python scripts/verify_vm_evidence.py vm-evidence.current.json
 ```
 
-脚本使用真实 OpenSandbox 适配器创建一个临时沙箱。它写入固定的 1000 行合成文本，以 64 KiB 响应预算分页并核对全文。随后检查命令达到一秒限时时提前结束，并确认未产生完成标记。脚本退出前发起回收，再独立查询同一个沙箱的终止状态。证据报告带当前 HEAD、UTC 生成时间、分页与限时结果、回收状态，并采用同目录临时文件 + `fsync` + `os.replace` 原子落盘；写入失败不会留下半份 JSON。
+脚本使用真实 OpenSandbox 适配器创建一个临时沙箱。它写入固定的 1000 行合成文本，以 64 KiB 响应预算分页并核对全文。随后检查命令达到一秒限时时提前结束，并确认未产生完成标记。脚本退出前发起回收，再独立查询同一个沙箱的终止状态。证据报告带当前 HEAD、UTC 生成时间、分页与限时结果、回收状态。JSON 和 detached signature 先写入不可变版本目录，再用一次 `os.replace` 原子切换 `vm-evidence.current.json` 指针；并发验签只会读到完整旧版本或完整新版本，不会读到新 JSON 配旧签名。
 
 标准输出同时是一份 JSON，记录阶段耗时、字节数、页数、超时状态和回收结果。验收失败返回非零退出码，报告只包含阶段和固定错误码或异常类型。该入口无需模型凭据，GitHub Actions 仍运行离线契约测试。
 
-`verify_vm_evidence.py` 默认只接受最近 24 小时内的通过证据，并逐项检查 schema、完整提交 SHA 与当前 HEAD 一致、`cleanup.status=confirmed`、分页/限时验收存在、回收确认以及禁止凭据字段或明显秘密值。可用 `--max-age-seconds` 调整新鲜度窗口，但提交一致和清理确认不能放宽。校验失败会列出中文原因并返回非零；重新运行真实验收，不能修改旧 JSON 伪造结果。证据文件默认被 `.gitignore` 排除，上传前仍需人工确认不含内部信息。
+`verify_vm_evidence.py` 默认只接受最近 24 小时内、schema v2 的通过证据，并逐项检查完整提交 SHA、`cleanup.status=confirmed`、分页/限时验收、禁止凭据字段、`evidenceSha256` 和 Ed25519 detached signature。可用 `--max-age-seconds` 调整新鲜度窗口，但提交一致、摘要和签名不能放宽。校验失败会列出中文原因并返回非零；重新运行真实验收，不能修改旧 JSON 伪造结果。指针、版本目录、证据 JSON 和 `.sig` 默认被 `.gitignore` 排除，上传前仍需人工确认不含内部信息。
 
-常见处理：`commitSha` 不一致说明验收后又改过代码，需要在新提交上重新跑 VM；`sample expired` 对应重新生成证据；`cleanup.status` 或回收错误要求先在虚拟机侧确认临时沙箱已终止，再执行下一轮；`敏感字段` 或 `疑似凭据值` 时删除该证据并检查生成参数和 `.env`，不要把真实凭据写进报告。
+仓库提交的 `keys/vm-evidence-public.pem` 是默认验签公钥。首次初始化或轮换时运行：
+
+```powershell
+python scripts/generate_vm_evidence_keypair.py --private-key C:\secure\vm-evidence-private.pem --public-key keys/vm-evidence-public.pem
+```
+
+生成器默认拒绝覆盖已有密钥，避免误操作轮换信任根。确需轮换时必须显式加 `--force`，并保留旧公钥用于校验历史证据。私钥只能保存在本机安全目录或密钥管理器；可通过 `--signing-key` 传入，也可把 PEM 放入 `VM_EVIDENCE_PRIVATE_KEY` 环境变量。公钥可以提交。发布时从 `.vm-evidence.current.bundles/<版本>/` 同时上传 `evidence.json` 和 `evidence.json.sig`，并使用 `--public-key` 指向该版本受信任公钥；本地也可以直接验签 `vm-evidence.current.json` 指针。缺少签名、错误公钥、摘要或任意字段被修改都会校验失败。
+
+常见处理：`commitSha` 不一致说明验收后又改过代码，需要在新提交上重新跑 VM；证据已过期对应重新生成；`cleanup.status` 或回收错误要求先在虚拟机侧确认临时沙箱已终止，再执行下一轮；`敏感字段` 或 `疑似凭据值` 时删除该证据并检查生成参数和 `.env`；签名失败时检查公钥版本、签名文件是否同时上传以及私钥是否对应。
 
 2026 年 12 月 2 日在本工作区虚拟机上连续运行两次，均完整读回 108,999 字节、1000 行，分为两页。设置一秒命令限时后，两次返回码均为 `-1`，包含 SDK 与网络开销的实测返回时间约为 2.05 秒。两次均通过管理接口的 `404` 响应确认自建沙箱已回收。分页检查分别耗时 5.02 和 4.44 秒。
 

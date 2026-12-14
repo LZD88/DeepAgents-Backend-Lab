@@ -1,6 +1,8 @@
 """Exercise check orchestration offline without counting it as VM evidence."""
 
 from datetime import timedelta
+from io import StringIO
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -9,7 +11,11 @@ from unittest.mock import Mock, patch
 
 from opensandbox.exceptions import SandboxApiException
 
-from opensandbox_vm_check import CheckFailure, atomic_write_json, check_paging, check_timeout, run_vm_check, verify_termination
+from opensandbox_vm_check import (
+    CheckFailure, atomic_write_json, check_paging, check_timeout, main, run_vm_check, verify_termination,
+    write_signed_evidence,
+)
+from evidence_signing import generate_keypair, load_private_key, resolve_signed_bundle
 from opensandboxbackend import OpenSandboxBackend
 from sandbox_config import SandboxSettings
 from test_backend_contract import FakeSandbox
@@ -68,6 +74,44 @@ class VmCheckTests(unittest.TestCase):
                     atomic_write_json(target, {'status': 'passed'})
             self.assertFalse(target.exists())
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_pointer_failure_keeps_previous_signed_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            private = root / 'private.pem'
+            public = root / 'public.pem'
+            generate_keypair(private, public)
+            pointer = root / 'vm-evidence.current.json'
+            private_key = load_private_key(private)
+            write_signed_evidence(pointer, {'version': 1}, private_key)
+            previous_pointer = pointer.read_bytes()
+            with patch('evidence_signing.atomic_write_bytes', side_effect=OSError('pointer failed')):
+                with self.assertRaises(OSError):
+                    write_signed_evidence(pointer, {'version': 2}, private_key)
+            self.assertEqual(pointer.read_bytes(), previous_pointer)
+            evidence, signature = resolve_signed_bundle(pointer, json.loads(pointer.read_text(encoding='utf-8')))
+            self.assertTrue(evidence.is_file())
+            self.assertTrue(signature.is_file())
+
+    def test_main_seals_and_publishes_signed_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            private = root / 'private.pem'
+            public = root / 'public.pem'
+            generate_keypair(private, public)
+            pointer = root / 'vm-evidence.current.json'
+            report = {
+                'schemaVersion': 'lab-vm-evidence/v2', 'version': 2, 'commitSha': 'a' * 40,
+                'status': 'passed', 'steps': {}, 'cleanup': {'status': 'confirmed'},
+            }
+            argv = ['opensandbox_vm_check.py', '--output', str(pointer), '--signing-key', str(private)]
+            with patch('opensandbox_vm_check.current_commit', return_value='a' * 40), \
+                    patch.object(SandboxSettings, 'from_env', return_value=self.settings), \
+                    patch('opensandbox_vm_check.run_vm_check', return_value=report), \
+                    patch('sys.argv', argv), patch('sys.stdout', new_callable=StringIO):
+                self.assertEqual(main(), 0)
+            evidence, _ = resolve_signed_bundle(pointer, json.loads(pointer.read_text(encoding='utf-8')))
+            self.assertIn('evidenceSha256', json.loads(evidence.read_text(encoding='utf-8')))
 
 
 if __name__ == '__main__':

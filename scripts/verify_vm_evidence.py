@@ -12,8 +12,14 @@ import subprocess
 import sys
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from evidence_signing import (
+    BUNDLE_POINTER_SCHEMA, EvidenceSignatureError, load_public_key,
+    resolve_signed_bundle, signature_path as detached_signature_path, verify_payload,
+)
 
-SCHEMA = 'lab-vm-evidence/v1'
+
+SCHEMA = 'lab-vm-evidence/v2'
 MAX_BYTES = 1_000_000
 SHA = re.compile(r'^[0-9a-f]{40}$')
 SECRET_KEY = re.compile(r'(?:password|passwd|pwd|token|secret|authorization|api[_-]?key|credential)', re.I)
@@ -61,11 +67,17 @@ def _walk(value: Any, path='root'):
             yield from _walk(item, child)
 
 
-def verify_evidence(path, *, repo=None, max_age_seconds=24 * 60 * 60, now=None, head_commit=None):
+def verify_evidence(path, *, repo=None, max_age_seconds=24 * 60 * 60, now=None, head_commit=None,
+                    public_key_path=None, signature=None, _seen=None):
     path = Path(path)
     repo = Path(repo) if repo is not None else Path(__file__).resolve().parents[1]
     now = now or datetime.now(timezone.utc)
     errors: list[str] = []
+    seen = set(_seen or ())
+    resolved_path = path.resolve()
+    if resolved_path in seen:
+        return ['证据包指针循环引用']
+    seen.add(resolved_path)
     try:
         if path.stat().st_size > MAX_BYTES:
             return [f'证据文件超过 {MAX_BYTES} 字节上限']
@@ -84,11 +96,23 @@ def verify_evidence(path, *, repo=None, max_age_seconds=24 * 60 * 60, now=None, 
         return ['证据不是有效的 UTF-8 JSON']
     if not isinstance(evidence, dict):
         return ['证据根节点必须是对象']
+    if evidence.get('schemaVersion') == BUNDLE_POINTER_SCHEMA:
+        if signature is not None:
+            return ['证据包指针不能与外部 --signature 混用']
+        try:
+            evidence_path, signature_path = resolve_signed_bundle(path, evidence)
+        except EvidenceSignatureError as error:
+            return [str(error)]
+        return verify_evidence(
+            evidence_path, repo=repo, max_age_seconds=max_age_seconds, now=now,
+            head_commit=head_commit, public_key_path=public_key_path,
+            signature=signature_path, _seen=seen,
+        )
 
     version = evidence.get('version')
     if evidence.get('schemaVersion') != SCHEMA or not (
-            isinstance(version, int) and not isinstance(version, bool) and version == 1):
-        errors.append(f'证据 schema/version 必须是 {SCHEMA} / 1')
+            isinstance(version, int) and not isinstance(version, bool) and version == 2):
+        errors.append(f'证据 schema/version 必须是 {SCHEMA} / 2')
     if evidence.get('environment') != 'real_opensandbox':
         errors.append('证据必须来自 real_opensandbox，不能用离线测试代替')
 
@@ -143,6 +167,16 @@ def verify_evidence(path, *, repo=None, max_age_seconds=24 * 60 * 60, now=None, 
             errors.append(f'证据包含敏感字段：{location}')
         if isinstance(value, str) and SECRET_VALUE.search(value):
             errors.append(f'证据包含疑似凭据值：{location}')
+
+    public_key = Path(public_key_path) if public_key_path else repo / 'keys/vm-evidence-public.pem'
+    sig_path = Path(signature) if signature else detached_signature_path(path)
+    try:
+        signature_bytes = sig_path.read_bytes()
+    except OSError:
+        errors.append('缺少 detached 证据签名文件')
+    else:
+        try: verify_payload(evidence, signature_bytes, load_public_key(public_key))
+        except EvidenceSignatureError as error: errors.append(str(error))
     return list(dict.fromkeys(errors))
 
 
@@ -151,10 +185,13 @@ def main(argv=None):
     parser.add_argument('evidence', type=Path, help='opensandbox_vm_check.py 生成的 JSON 文件')
     parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument('--max-age-seconds', type=int, default=24 * 60 * 60)
+    parser.add_argument('--public-key', type=Path, default=None)
+    parser.add_argument('--signature', type=Path, default=None)
     args = parser.parse_args(argv)
     if args.max_age_seconds < 1:
         parser.error('--max-age-seconds 必须大于 0')
-    errors = verify_evidence(args.evidence, repo=args.repo, max_age_seconds=args.max_age_seconds)
+    errors = verify_evidence(args.evidence, repo=args.repo, max_age_seconds=args.max_age_seconds,
+                             public_key_path=args.public_key, signature=args.signature)
     if errors:
         print('VM 验收证据校验失败：', file=sys.stderr)
         for error in errors:

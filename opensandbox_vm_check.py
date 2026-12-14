@@ -19,6 +19,7 @@ from opensandbox.transport import RetryPolicy
 
 from opensandboxbackend import OpenSandboxBackend, create_sandbox
 from sandbox_config import SandboxSettings, owned_sandbox
+from evidence_signing import EvidenceSignatureError, load_private_key, publish_signed_bundle, seal_payload
 
 
 FILE_PATH = '/tmp/lab-vm-check/paging.txt'
@@ -158,8 +159,12 @@ def atomic_write_json(path, payload):
         except FileNotFoundError: pass
 
 
+def write_signed_evidence(path, payload, private_key):
+    return publish_signed_bundle(Path(path), payload, private_key)
+
+
 def run_vm_check(settings):
-    report = {'schemaVersion': 'lab-vm-evidence/v1', 'version': 1,
+    report = {'schemaVersion': 'lab-vm-evidence/v2', 'version': 2,
               'commitSha': current_commit(),
               'createdAt': datetime.now(timezone.utc).isoformat(),
               'environment': 'real_opensandbox', 'status': 'failed',
@@ -199,7 +204,8 @@ def run_vm_check(settings):
 def main():
     parser = argparse.ArgumentParser(description='Verify a configured real OpenSandbox VM with synthetic data.')
     parser.add_argument('--env-file', type=Path, help='Read only sandbox settings from this dotenv file.')
-    parser.add_argument('--output', type=Path, help='Atomically save the evidence JSON to this path.')
+    parser.add_argument('--output', type=Path, help='Atomically publish the signed evidence bundle pointer here.')
+    parser.add_argument('--signing-key', type=Path, help='Ed25519 private key used for detached evidence signing.')
     args = parser.parse_args()
     # The report is intentionally free of SDK logs, raw exceptions, and sandbox IDs.
     logging.disable(logging.CRITICAL)
@@ -214,19 +220,21 @@ def main():
                     os.environ.setdefault(name, values[name])
         report = run_vm_check(SandboxSettings.from_env())
     except Exception as exc:
-        report = {'schemaVersion': 'lab-vm-evidence/v1', 'version': 1,
+        report = {'schemaVersion': 'lab-vm-evidence/v2', 'version': 2,
                   'commitSha': commit_sha or '', 'createdAt': datetime.now(timezone.utc).isoformat(),
                   'environment': 'real_opensandbox', 'status': 'failed',
                   'failure': {'phase': 'configuration', 'code': type(exc).__name__}}
+    report = seal_payload(report)
     write_failed = False
     if args.output:
         try:
             if not report.get('commitSha'):
                 raise OSError('commit unavailable')
-            atomic_write_json(args.output, report)
-        except OSError:
+            private_key = load_private_key(args.signing_key, os.getenv('VM_EVIDENCE_PRIVATE_KEY'))
+            write_signed_evidence(args.output, report, private_key)
+        except (OSError, EvidenceSignatureError) as error:
             write_failed = True
-            print('证据写入失败：无法确认当前提交或原子落盘失败，原文件未被部分覆盖。', file=sys.stderr)
+            print(f'证据写入或签名失败：{error}。', file=sys.stderr)
     print(json.dumps(report, indent=2))
     return 0 if report['status'] == 'passed' and not write_failed else 1
 

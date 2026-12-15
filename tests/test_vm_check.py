@@ -155,6 +155,28 @@ class VmCheckTests(unittest.TestCase):
                 write_signed_evidence(pointer, payload, key)
             self.assertEqual(pointer.read_bytes(), previous)
 
+    def test_failed_vm_and_dirty_checkout_keep_both_failure_codes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, _ = self.evidence_repo(root)
+            private = root / 'private.pem'
+            generate_keypair(private, root / 'public.pem')
+            pointer = root / 'vm-evidence.current.json'
+
+            def offline(_settings):
+                source.write_text('version = 2\n', encoding='utf-8')
+                raise ConnectionError()
+
+            argv = ['check', '--output', str(pointer), '--signing-key', str(private)]
+            with patch('sys.argv', argv), patch('sys.stdout', new_callable=StringIO) as output, \
+                    patch.object(SandboxSettings, 'from_env', return_value=self.settings), \
+                    patch('opensandbox_vm_check.create_sandbox', side_effect=offline):
+                self.assertEqual(main(), 1)
+            report = json.loads(output.getvalue())
+            self.assertEqual(report['failure']['code'], 'ConnectionError')
+            self.assertEqual(report['signingFailure']['code'], 'git_worktree_dirty')
+            self.assertFalse(pointer.exists())
+
     def test_main_seals_and_publishes_signed_report(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

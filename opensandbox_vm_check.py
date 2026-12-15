@@ -128,7 +128,7 @@ def current_commit(root=None):
     root = Path(root or __file__).resolve().parent
     result = subprocess.run(
         ['git', '-C', str(root), 'rev-parse', '--verify', 'HEAD'], capture_output=True, text=True,
-        encoding='utf-8', errors='replace', check=False,
+        encoding='utf-8', errors='replace', check=False, timeout=15,
     )
     value = result.stdout.strip().lower()
     if result.returncode != 0 or len(value) != 40 or any(char not in '0123456789abcdef' for char in value):
@@ -262,8 +262,9 @@ def main():
             write_signed_evidence(args.output, report, private_key)
         except CheckFailure as error:
             write_failed = True
+            failure_key = 'signingFailure' if 'failure' in report else 'failure'
             report = seal_payload({**report, 'status': 'failed',
-                                   'failure': {'phase': 'signing', 'code': failure_code(error)}})
+                                   failure_key: {'phase': 'signing', 'code': failure_code(error)}})
         except (OSError, EvidenceSignatureError) as error:
             write_failed = True
             print(f'证据写入或签名失败：{error}。', file=sys.stderr)

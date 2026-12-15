@@ -97,6 +97,8 @@ python scripts/verify_vm_evidence.py vm-evidence.current.json
 
 脚本使用真实 OpenSandbox 适配器创建一个临时沙箱。它写入固定的 1000 行合成文本，以 64 KiB 响应预算分页并核对全文。随后检查命令达到一秒限时时提前结束，并确认未产生完成标记。脚本退出前发起回收，再独立查询同一个沙箱的终止状态。证据报告带当前 HEAD、UTC 生成时间、分页与限时结果、回收状态。JSON 和 detached signature 先写入不可变版本目录，再用一次 `os.replace` 原子切换 `vm-evidence.current.json` 指针；并发验签只会读到完整旧版本或完整新版本，不会读到新 JSON 配旧签名。
 
+开始验收和签名前都会核对 Git 工作区。未提交的修改、已暂存的改动或未跟踪的文件会返回 `git_worktree_dirty`，验收期间切换提交会返回 `git_head_changed`，无法核验会返回 `git_status_unavailable`。这些情况都不会发布新证据或覆盖上次指针。请在干净的工作区重新验收，配置、私钥和报告应放在仓库外或已忽略的位置。
+
 标准输出同时是一份 JSON，记录阶段耗时、字节数、页数、超时状态和回收结果。验收失败返回非零退出码，报告只包含阶段和固定错误码或异常类型。该入口无需模型凭据，GitHub Actions 仍运行离线契约测试。
 
 `verify_vm_evidence.py` 默认只接受最近 24 小时内、schema v2 的通过证据，并逐项检查完整提交 SHA、`cleanup.status=confirmed`、分页/限时验收、禁止凭据字段、`evidenceSha256` 和 Ed25519 detached signature。可用 `--max-age-seconds` 调整新鲜度窗口，但提交一致、摘要和签名不能放宽。校验失败会列出中文原因并返回非零；重新运行真实验收，不能修改旧 JSON 伪造结果。指针、版本目录、证据 JSON 和 `.sig` 默认被 `.gitignore` 排除，上传前仍需人工确认不含内部信息。

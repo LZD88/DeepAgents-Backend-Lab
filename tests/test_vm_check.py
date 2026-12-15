@@ -4,6 +4,7 @@ from datetime import timedelta
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -24,6 +25,22 @@ from test_backend_contract import FakeSandbox
 class VmCheckTests(unittest.TestCase):
     def setUp(self):
         self.settings = SandboxSettings('http://127.0.0.1:9', 'fixture-key', 'fixture-image', 60, 30, 65536)
+
+    def evidence_repo(self, root):
+        repo = root / 'repo'
+        repo.mkdir()
+        def git(*args):
+            return subprocess.run(
+                ['git', '-C', str(repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+                 '-c', 'commit.gpgsign=false', *args], check=True, capture_output=True, text=True,
+            ).stdout.strip()
+        git('init', '-q')
+        source = repo / 'opensandbox_vm_check.py'
+        source.write_text('version = 1\n', encoding='utf-8')
+        git('add', source.name)
+        git('commit', '-qm', 'initial')
+        self.enterContext(patch('opensandbox_vm_check.__file__', str(source)))
+        return source, git
 
     def test_paging_check_exercises_the_real_file_protocol(self):
         with tempfile.TemporaryDirectory() as root:
@@ -83,15 +100,60 @@ class VmCheckTests(unittest.TestCase):
             generate_keypair(private, public)
             pointer = root / 'vm-evidence.current.json'
             private_key = load_private_key(private)
-            write_signed_evidence(pointer, {'version': 1}, private_key)
+            _, git = self.evidence_repo(root)
+            commit = git('rev-parse', 'HEAD')
+            write_signed_evidence(pointer, {'version': 1, 'commitSha': commit}, private_key)
             previous_pointer = pointer.read_bytes()
             with patch('evidence_signing.atomic_write_bytes', side_effect=OSError('pointer failed')):
                 with self.assertRaises(OSError):
-                    write_signed_evidence(pointer, {'version': 2}, private_key)
+                    write_signed_evidence(pointer, {'version': 2, 'commitSha': commit}, private_key)
             self.assertEqual(pointer.read_bytes(), previous_pointer)
             evidence, signature = resolve_signed_bundle(pointer, json.loads(pointer.read_text(encoding='utf-8')))
             self.assertTrue(evidence.is_file())
             self.assertTrue(signature.is_file())
+
+    def test_dirty_checkout_rejected_before_vm_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, git = self.evidence_repo(root)
+            pointer = root / 'vm-evidence.current.json'
+            for kind in ('untracked', 'modified', 'staged'):
+                with self.subTest(kind=kind):
+                    if kind == 'untracked':
+                        extra = source.with_name('extra.py')
+                        extra.write_text('temporary', encoding='utf-8')
+                    elif kind == 'modified':
+                        extra.unlink()
+                        source.write_text('version = 2\n', encoding='utf-8')
+                    else:
+                        git('add', source.name)
+                    with patch('sys.argv', ['check', '--output', str(pointer)]), \
+                            patch.object(SandboxSettings, 'from_env', return_value=self.settings), \
+                            patch('opensandbox_vm_check.create_sandbox', side_effect=AssertionError) as create, \
+                            patch('sys.stdout', new_callable=StringIO) as output, patch('sys.stderr', new_callable=StringIO):
+                        self.assertEqual(main(), 1)
+                    create.assert_not_called()
+                    self.assertEqual(json.loads(output.getvalue())['failure']['code'], 'git_worktree_dirty')
+                    self.assertFalse(pointer.exists())
+
+    def test_workspace_changes_before_signing_preserve_previous_pointer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, git = self.evidence_repo(root)
+            private = root / 'private.pem'
+            generate_keypair(private, root / 'public.pem')
+            pointer = root / 'vm-evidence.current.json'
+            key = load_private_key(private)
+            payload = {'commitSha': git('rev-parse', 'HEAD'), 'status': 'passed'}
+            write_signed_evidence(pointer, payload, key)
+            previous = pointer.read_bytes()
+            source.write_text('version = 2\n', encoding='utf-8')
+            with self.assertRaisesRegex(CheckFailure, 'git_worktree_dirty'):
+                write_signed_evidence(pointer, payload, key)
+            git('commit', '-qam', 'next')
+            with self.assertRaisesRegex(CheckFailure, 'git_head_changed'):
+                write_signed_evidence(pointer, payload, key)
+            self.assertEqual(pointer.read_bytes(), previous)
 
     def test_main_seals_and_publishes_signed_report(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -100,13 +162,13 @@ class VmCheckTests(unittest.TestCase):
             public = root / 'public.pem'
             generate_keypair(private, public)
             pointer = root / 'vm-evidence.current.json'
+            _, git = self.evidence_repo(root)
             report = {
-                'schemaVersion': 'lab-vm-evidence/v2', 'version': 2, 'commitSha': 'a' * 40,
+                'schemaVersion': 'lab-vm-evidence/v2', 'version': 2, 'commitSha': git('rev-parse', 'HEAD'),
                 'status': 'passed', 'steps': {}, 'cleanup': {'status': 'confirmed'},
             }
             argv = ['opensandbox_vm_check.py', '--output', str(pointer), '--signing-key', str(private)]
-            with patch('opensandbox_vm_check.current_commit', return_value='a' * 40), \
-                    patch.object(SandboxSettings, 'from_env', return_value=self.settings), \
+            with patch.object(SandboxSettings, 'from_env', return_value=self.settings), \
                     patch('opensandbox_vm_check.run_vm_check', return_value=report), \
                     patch('sys.argv', argv), patch('sys.stdout', new_callable=StringIO):
                 self.assertEqual(main(), 0)

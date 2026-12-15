@@ -136,6 +136,27 @@ def current_commit(root=None):
     return value
 
 
+def clean_commit():
+    """Reject local changes without disclosing file names in the report."""
+    root = Path(__file__).resolve().parent
+    try:
+        commit = current_commit()
+        status = subprocess.run(
+            ['git', '-C', str(root), 'status', '--porcelain=v1', '-z',
+             '--untracked-files=all', '--ignore-submodules=none'],
+            capture_output=True, check=False, timeout=15,
+        )
+        if status.returncode:
+            raise CheckFailure('git_status_unavailable')
+        if status.stdout:
+            raise CheckFailure('git_worktree_dirty')
+        if current_commit() != commit:
+            raise CheckFailure('git_head_changed')
+        return commit
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        raise CheckFailure('git_status_unavailable') from exc
+
+
 def atomic_write_json(path, payload):
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -160,6 +181,8 @@ def atomic_write_json(path, payload):
 
 
 def write_signed_evidence(path, payload, private_key):
+    if clean_commit() != payload.get('commitSha'):
+        raise CheckFailure('git_head_changed')
     return publish_signed_bundle(Path(path), payload, private_key)
 
 
@@ -211,7 +234,7 @@ def main():
     logging.disable(logging.CRITICAL)
     commit_sha = None
     try:
-        commit_sha = current_commit()
+        commit_sha = clean_commit()
         if args.env_file:
             with args.env_file.open(encoding='utf-8-sig') as source:
                 values = dotenv_values(stream=source, interpolate=False)
@@ -219,11 +242,16 @@ def main():
                 if values.get(name):
                     os.environ.setdefault(name, values[name])
         report = run_vm_check(SandboxSettings.from_env())
+        if report.get('commitSha') != commit_sha:
+            raise CheckFailure('git_head_changed')
     except Exception as exc:
         report = {'schemaVersion': 'lab-vm-evidence/v2', 'version': 2,
                   'commitSha': commit_sha or '', 'createdAt': datetime.now(timezone.utc).isoformat(),
                   'environment': 'real_opensandbox', 'status': 'failed',
-                  'failure': {'phase': 'configuration', 'code': type(exc).__name__}}
+                  'failure': {'phase': 'configuration', 'code': failure_code(exc)}}
+        if isinstance(exc, CheckFailure):
+            print(json.dumps(seal_payload(report), indent=2))
+            return 1
     report = seal_payload(report)
     write_failed = False
     if args.output:
@@ -232,6 +260,10 @@ def main():
                 raise OSError('commit unavailable')
             private_key = load_private_key(args.signing_key, os.getenv('VM_EVIDENCE_PRIVATE_KEY'))
             write_signed_evidence(args.output, report, private_key)
+        except CheckFailure as error:
+            write_failed = True
+            report = seal_payload({**report, 'status': 'failed',
+                                   'failure': {'phase': 'signing', 'code': failure_code(error)}})
         except (OSError, EvidenceSignatureError) as error:
             write_failed = True
             print(f'证据写入或签名失败：{error}。', file=sys.stderr)

@@ -184,6 +184,30 @@ class SQLiteBackend(BackendProtocol):
             )
         return EditResult(path=file_path, occurrences=occurrences)
 
+    def _body_batch(self, paths):
+        marks = ",".join("?" for _ in paths)
+        with self._lock:
+            return self._conn.execute(
+                f"SELECT path,content FROM files WHERE path IN ({marks}) ORDER BY path", paths
+            ).fetchall()
+
+    def _grep_bodies(self, selected):
+        """Bound prefetch by metadata size and SQLite variable count. Large files travel alone."""
+        capacity = min(256, self._metadata_batch_size)
+        byte_limit = 1024 * 1024
+        paths, size = [], 0
+        for entry in selected:
+            if paths and size + entry["size"] > byte_limit:
+                yield from self._body_batch(paths)
+                paths, size = [], 0
+            paths.append(entry["path"])
+            size += entry["size"]
+            if len(paths) >= capacity or size >= byte_limit:
+                yield from self._body_batch(paths)
+                paths, size = [], 0
+        if paths:
+            yield from self._body_batch(paths)
+
     def grep(
         self, pattern: str,
         path: Optional[str] = None,
@@ -197,10 +221,7 @@ class SQLiteBackend(BackendProtocol):
         except ValueError:
             return GrepResult(matches=[])
         matches = []
-        for metadata in selected:
-            row = self._get_file(metadata['path'])
-            if row is None:
-                continue
+        for row in self._grep_bodies(selected):
             result = grep_matches_from_files({row['path']: {'content': row['content']}}, pattern,
                 max_count=None if max_count is None else max_count - len(matches))
             matches.extend(result.matches or [])

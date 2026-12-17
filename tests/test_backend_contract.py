@@ -168,19 +168,25 @@ class BackendContractTests(unittest.TestCase):
 
     def test_sqlite_prefilters_path_and_glob_before_reading_bodies(self):
         with SQLiteBackend() as backend:
-            for path in ['/notes/a.txt', '/notes/skip.bin', '/unrelated/b.txt']:
-                backend.write(path, 'needle\nneedle')
-            statements = []
-            backend._conn.set_trace_callback(statements.append)
+            backend.write('/notes/a.txt', 'needle\nneedle')
+            backend.write('/notes/skip.bin', 'excluded binary')
+            backend.write('/unrelated/b.txt', 'excluded directory')
+            bodies = []
+
+            def track_text(value):
+                text = value.decode('utf-8')
+                if text in {'needle\nneedle', 'excluded binary', 'excluded directory'}:
+                    bodies.append(text)
+                return text
+
+            backend._conn.text_factory = track_text
             result = backend.grep('needle', '/notes', '*.txt', max_count=1)
             self.assertEqual(len(result.matches), 1)
             self.assertTrue(result.truncated)
-            body_reads = [sql for sql in statements if sql.startswith('SELECT *')]
-            self.assertEqual(len(body_reads), 1)
-            self.assertIn('/notes/a.txt', body_reads[0])
-            statements.clear()
+            self.assertEqual(bodies, ['needle\nneedle'])
+            bodies.clear()
             self.assertEqual(len(backend.glob('*.txt', '/notes').matches), 1)
-            self.assertFalse(any(sql.startswith('SELECT *') for sql in statements))
+            self.assertEqual(bodies, [])
             self.assertIsNotNone(backend.grep('x', '/', '../*').error)
 
     def test_multiple_sqlite_connections_do_not_lose_edits_or_create_twice(self):

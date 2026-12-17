@@ -31,15 +31,11 @@ class SQLiteIndexedSearchTests(unittest.TestCase):
             tracemalloc.stop()
             self.assertEqual(len(result.matches), 12)
             self.assertFalse(result.truncated)
-            self.assertEqual(sum(sql.startswith('SELECT *') for sql in statements), 12)
-            self.assertTrue(all('substr' not in sql for sql in statements))
-            metadata_reads = [sql for sql in statements if sql.startswith('SELECT path,size')]
-            self.assertEqual(len(metadata_reads), 2)  # exact file plus one range page
-            self.assertTrue(all('LIMIT 256' in sql for sql in metadata_reads if 'path >=' in sql))
+            self.assertLessEqual(len(statements), 3)
             self.assertLess(peak, 1024 * 1024)
             print('\nSQLite 100000 unrelated / 12 target: baseline=%s; range=%s; '
-                  'metadata pages=1; body reads=12; peak_bytes=%d; seconds=%.6f' % (
-                      [row['detail'] for row in baseline], [row['detail'] for row in improved], peak, elapsed))
+                  'queries=%d; peak_bytes=%d; seconds=%.6f' % (
+                      [row['detail'] for row in baseline], [row['detail'] for row in improved], len(statements), peak, elapsed))
 
     def test_keyset_batches_and_early_exit_read_only_needed_bodies(self):
         with SQLiteBackend(metadata_batch_size=4) as backend:
@@ -50,15 +46,51 @@ class SQLiteIndexedSearchTests(unittest.TestCase):
             result = backend.grep('needle', '/notes', max_count=2)
             self.assertTrue(result.truncated)
             self.assertEqual(len(result.matches), 2)
-            self.assertEqual(sum(sql.startswith('SELECT *') for sql in statements), 3)
-            self.assertEqual(sum('LIMIT 4' in sql for sql in statements), 1)
+            self.assertLessEqual(len(statements), 3)
             statements.clear()
             exact = backend.grep('needle', '/notes', max_count=3)
             self.assertFalse(exact.truncated)
             self.assertEqual(len(exact.matches), 3)
-            range_reads = [sql for sql in statements if 'LIMIT 4' in sql]
-            self.assertEqual(len(range_reads), 5)
-            self.assertTrue(all('path > ' in sql for sql in range_reads[1:]))
+            self.assertLessEqual(len(statements), 11)
+
+    def test_grep_batches_5000_small_files_and_keeps_path_order(self):
+        with SQLiteBackend() as backend:
+            backend._conn.executemany("INSERT INTO files VALUES (?,?,?,?)",
+                (("/notes/%04d.txt" % i, "hit" if i % 251 == 0 else "abc", 3, "2026-01-01")
+                 for i in reversed(range(5000))))
+            backend._conn.commit()
+            queries = 0
+
+            def count(_):
+                nonlocal queries
+                queries += 1
+
+            backend._conn.set_trace_callback(count)
+            self.assertEqual(backend.grep("absent", "/notes").matches, [])
+            backend._conn.set_trace_callback(None)
+            print("SQLite 5000 small files, no hit, queries:", queries)
+            self.assertLessEqual(queries, 50)
+            result = backend.grep("hit", "/notes", "*.txt", max_count=5)
+            self.assertEqual([item["path"] for item in result.matches],
+                             ["/notes/%04d.txt" % (i * 251) for i in range(5)])
+            self.assertTrue(result.truncated)
+
+    def test_grep_stops_before_next_large_file_batch(self):
+        with SQLiteBackend() as backend:
+            backend.write("/a.txt", "needle\nneedle")
+            backend.write("/b.txt", "b" * (1024 * 1024))
+            sizes = []
+
+            def observe(value):
+                sizes.append(len(value))
+                return value.decode("utf-8")
+
+            backend._conn.text_factory = observe
+            result = backend.grep("needle", "/", max_count=1)
+            self.assertTrue(result.truncated)
+            self.assertLess(max(sizes), 1024 * 1024)
+            self.assertEqual(backend.grep("absent", "/").matches, [])
+            self.assertIn(1024 * 1024, sizes)
 
     def test_root_unicode_exact_file_and_similar_prefix_glob_contract(self):
         with SQLiteBackend(metadata_batch_size=2) as backend:

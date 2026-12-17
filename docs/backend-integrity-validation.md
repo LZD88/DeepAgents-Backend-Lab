@@ -30,18 +30,18 @@ The fake runs Python helper code against a temporary filesystem, so these checks
 
 ## SQLite plan and measurements
 
-`tests/test_sqlite_indexed_search.py` constructs an isolated in-memory database with 100,000 unrelated paths and 12 fixed `/notes` files. The test checks `EXPLAIN QUERY PLAN`, actual body-select count, metadata page SQL and traced Python peak allocation. No absolute time threshold is used.
+The in-memory SQLite tests compare the query plans, count all reads during grep, and check the memory used to search 12 files in a database containing 100,000 unrelated paths. The measured times depend on the environment.
 
 | Item | Observed |
 | --- | --- |
-| Previous `path = ? OR substr(path,1,?) = ? ORDER BY path` | `SCAN files USING INDEX sqlite_autoindex_files_1` |
-| New `path >= ? AND path < ? ORDER BY path LIMIT ?` | `SEARCH files USING INDEX sqlite_autoindex_files_1 (path>? AND path<?)` |
-| Candidate metadata | One 256-capacity range page containing 12 rows, plus exact-file lookup |
-| Body reads | 12; no unrelated body selects |
-| Traced peak Python allocation | 11,058 bytes in the recorded run |
-| Target grep elapsed | 0.000511 seconds in the recorded run; environment-specific evidence, not a latency guarantee |
+| Previous path predicate with `substr` | `SCAN files USING INDEX sqlite_autoindex_files_1` |
+| Directory range with a path cursor | `SEARCH files USING INDEX sqlite_autoindex_files_1 (path>? AND path<?)` |
+| 12 selected files | 3 queries (exact path, directory metadata, one batch of 12 bodies) |
+| Traced peak Python allocation | 11,827 bytes in the recorded run |
+| Target grep elapsed | 0.001011 seconds in the recorded run |
+| 5,000 small files in one directory, no match | 5,021 queries before batching and 41 after (1 exact path, 20 metadata pages, 20 body batches) |
 
-A separate 4-row page fixture verifies multiple keyset pages and that max_count=2 stops after the third matching body establishes truncation. Exactly three matches with no fourth match stays complete after checking the remaining selected candidates. Root, Unicode, similar directory prefixes, exact files, invalid globs and the existing two-connection create/edit contract are covered.
+A four-row page fixture checks that a limit of two stops the search in the first batch once a third match proves truncation. A limit of three remains complete when no fourth match exists. Coverage includes root and Unicode paths, similar directory names, exact files, invalid globs and edits from a second connection.
 
 Only selective directory positioning avoids unrelated indexed paths. Root/broad searches still scale with the selected metadata/text, and returned matches consume output-proportional memory. Searches use per-file best effort under concurrent edits rather than a frozen cross-file snapshot; WAL and `BEGIN IMMEDIATE` editing remain unchanged.
 

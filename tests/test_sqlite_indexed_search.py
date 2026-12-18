@@ -53,6 +53,25 @@ class SQLiteIndexedSearchTests(unittest.TestCase):
             self.assertEqual(len(exact.matches), 3)
             self.assertLessEqual(len(statements), 11)
 
+    def test_list_skips_deep_descendants_and_preserves_neighboring_paths(self):
+        with SQLiteBackend() as backend:
+            backend._conn.executemany("INSERT INTO files VALUES (?,?,?,?)",
+                (("/目录/芯片/板卡/%04d.txt" % i, "abc", 3, "2026-01-01") for i in range(5000)))
+            backend._conn.commit()
+            for path in ("/目录/芯片", "/目录/芯片0", "/目录/芯片0/规格.txt", "/目录2/其他.txt"):
+                backend.write(path, "x")
+            queries = []
+            backend._conn.set_trace_callback(queries.append)
+            entries = backend.ls("/目录").entries
+            backend._conn.set_trace_callback(None)
+            self.assertEqual([(item["path"], item["is_dir"]) for item in entries], [
+                ("/目录/芯片", False), ("/目录/芯片/", True),
+                ("/目录/芯片0", False), ("/目录/芯片0/", True)])
+            self.assertEqual(entries[2]["size"], 1)
+            print("SQLite ls 5000 descendants, queries:", len(queries))
+            self.assertLessEqual(len(queries), 3)
+            self.assertEqual(len(backend.glob("**/*.txt", "/目录/芯片").matches), 5000)
+
     def test_grep_batches_5000_small_files_and_keeps_path_order(self):
         with SQLiteBackend() as backend:
             backend._conn.executemany("INSERT INTO files VALUES (?,?,?,?)",

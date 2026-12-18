@@ -58,7 +58,7 @@ class SQLiteBackend(BackendProtocol):
             )
             return cur.fetchone()
 
-    def _all_files(self, prefix: str = "/", *, content=False):
+    def _all_files(self, prefix: str = "/", *, content=False, skip_subtrees=False):
         """Yield exact-file and descendant metadata using indexed keyset pages.
 
         No cursor or connection lock is held while a caller reads a body.
@@ -75,20 +75,27 @@ class SQLiteBackend(BackendProtocol):
         # The last character is always ASCII '/', so its successor is '0',
         # including for Unicode directories and the root range ['/', '0').
         upper = directory[:-1] + '0'
-        last = None
+        lower, inclusive = directory, True
         while True:
-            predicate = 'path >= ? AND path < ?' if last is None else 'path > ? AND path < ?'
+            predicate = 'path >= ? AND path < ?' if inclusive else 'path > ? AND path < ?'
             with self._lock:
                 rows = self._conn.execute(
                     'SELECT ' + columns + ' FROM files WHERE ' + predicate + ' ORDER BY path LIMIT ?',
-                    (directory if last is None else last, upper, self._metadata_batch_size),
+                    (lower, upper, self._metadata_batch_size),
                 ).fetchall()
             if not rows:
                 return
             yield from rows
             if len(rows) < self._metadata_batch_size:
                 return
-            last = rows[-1]['path']
+            lower, inclusive = rows[-1]['path'], False
+            if skip_subtrees:
+                # All earlier children in this page are complete. If the page
+                # ends inside a child, ls already knows that directory exists.
+                slash = lower.find('/', len(directory))
+                if slash >= 0:
+                    # Include the immediate successor itself, e.g. /foo0 after /foo/.
+                    lower, inclusive = lower[:slash] + '0', True
 
     def _selected_files(self, path, glob=None):
         normalized = _normalize_path(path)
@@ -101,7 +108,7 @@ class SQLiteBackend(BackendProtocol):
         path = path.rstrip("/") + "/"
         result = []
         seen_dirs = set()
-        for row in self._all_files(path):
+        for row in self._all_files(path, skip_subtrees=True):
             fp = row["path"]
             remaining = fp[len(path):]
             if "/" in remaining:

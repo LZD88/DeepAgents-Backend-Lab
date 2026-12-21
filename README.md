@@ -158,7 +158,7 @@ python scripts/generate_vm_evidence_keypair.py --private-key C:\secure\vm-eviden
 
 ## SQLite 搜索与接口契约验证
 
-SQLite 的 `read` 和 `aread` 也支持 `expected_version`。连续读取时传入上一页的 `next_offset` 与 `file_version`。文件版本由同一次查询取到的正文计算，其他连接修改文件后，旧版本续页会提示从第一页重读。已有 SQLite 文件无需迁移。
+SQLite 的 `read` 和 `aread` 也支持 `expected_version`。连续读取时传入上一页的 `next_offset` 与 `file_version`。首次读取在同一个 SQLite 快照里按 32 KiB 分块计算 SHA-256 和行数，同时记录稀疏行索引。每个连接最多缓存 16 份索引，续页从目标行之前的检查点读取。同连接写入或其他连接提交后，下一次读取会重建索引。版本不同将提示从第一页重读。已有 SQLite 文件无需迁移。返回内容所占内存仍与所选行的长度相关，纯空白文件按 DeepAgents 约定保留原文。
 
 SQLite 的列表和 glob 查询只读取元数据。精确文件使用主键查询；目录后代使用二进制排序下的半开区间 `[directory + '/', directory + '0')`，因此 `/notes` 不会包含 `/notes2`，Unicode 目录名也遵循同样规则。元数据默认按路径游标分批读取，每批 256 条，可通过 `metadata_batch_size` 配置为 1–4096。Grep 先按目录和 glob 筛选，再按路径顺序分批读取正文。每批最多 256 个文件，且不超过元数据批大小。按文件记录的字节数累计，超过 1 MiB 时另起一批，单个超限文件独立读取。确认匹配被截断后不再请求下一批。Glob 只保留匹配项的元数据，用于按修改时间排序；返回结果和列表所需的内存仍与输出规模成正比。根目录或宽范围查询仍需遍历所选元数据和正文，这不是全文索引。
 

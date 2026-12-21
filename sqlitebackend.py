@@ -1,4 +1,9 @@
 import asyncio
+from bisect import bisect_right
+import codecs
+from collections import OrderedDict
+from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import sqlite3
 from datetime import datetime
@@ -12,10 +17,69 @@ from deepagents.backends.protocol import (
 from deepagents.backends.utils import (
     InvalidGlobPatternError,
     _normalize_path, _relative_to_root, compile_grep_include_glob,
-    grep_matches_from_files, perform_string_replacement, slice_read_response,
+    grep_matches_from_files, perform_string_replacement, normalize_read_bounds,
 )
 
 from file_read import INVALID_FILE_VERSION, VersionedReadResult, valid_file_version
+
+
+_BLOCK_BYTES = 32 * 1024
+_LINE_ENDS = tuple('\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029')
+
+
+def _blocks(blob, encoding):
+    """Yield decoded blocks without separating the two characters in CRLF."""
+    decoder = codecs.getincrementaldecoder(encoding)()
+    carry = ''
+    while raw := blob.read(_BLOCK_BYTES):
+        final = blob.tell() == len(blob)
+        text = carry + decoder.decode(raw, final=final)
+        carry = ''
+        if not final and text.endswith('\r'):
+            text, carry = text[:-1], '\r'
+        if text:
+            yield text
+
+
+@dataclass
+class _LineIndex:
+    version: str
+    total: int
+    blank: bool
+    # One (completed line count, next byte) checkpoint per block with a line break.
+    anchors: list[tuple[int, int]]
+
+    @classmethod
+    def scan(cls, blob, encoding):
+        digest = hashlib.sha256()
+        anchors = [(0, 0)]
+        count = position = 0
+        blank, partial = True, False
+        for text in _blocks(blob, encoding):
+            digest.update(text.encode('utf-8'))
+            blank = blank and text.isspace()
+            lines = text.splitlines(keepends=True)
+            partial = not text.endswith(_LINE_ENDS)
+            complete = len(lines) - int(partial)
+            position += len(text.encode(encoding))
+            if complete:
+                count += complete
+                tail = len(lines[-1].encode(encoding)) if partial else 0
+                anchors.append((count, position - tail))
+        return cls(digest.hexdigest(), count + int(partial), blank, anchors)
+
+    def window(self, blob, encoding, start, end):
+        checkpoint = bisect_right(self.anchors, (start, len(blob))) - 1
+        count, position = self.anchors[checkpoint]
+        blob.seek(position)
+        parts = []
+        for text in _blocks(blob, encoding):
+            lines = text.splitlines(keepends=True)
+            parts.extend(lines[max(0, start-count):end-count])
+            count += len(lines) - int(not text.endswith(_LINE_ENDS))
+            if count >= end:
+                break
+        return ''.join(parts).replace('\r\n', '\n').replace('\r', '\n')
 
 
 class SQLiteBackend(BackendProtocol):
@@ -49,6 +113,9 @@ class SQLiteBackend(BackendProtocol):
             )
         """)
         self._conn.commit()
+        self._encoding = self._conn.execute("PRAGMA encoding").fetchone()[0]
+        self._indexes = OrderedDict()
+        self._generation = None
 
     # ---------- 内部工具 ----------
     def _get_file(self, path: str) -> Optional[sqlite3.Row]:
@@ -124,31 +191,68 @@ class SQLiteBackend(BackendProtocol):
                 ))
         return LsResult(entries=sorted(result, key=lambda item: item["path"]))
 
+    @contextmanager
+    def _read_snapshot(self):
+        """Pin the row, change counter and blob to one SQLite snapshot."""
+        with self._lock:
+            if self._conn.in_transaction:
+                # Never cache uncommitted bytes or commit a caller's pending writes.
+                yield False
+                return
+            self._conn.execute("BEGIN")
+            try:
+                yield True
+            finally:
+                self._conn.rollback()
+
+    def _line_index(self, rowid, blob, cacheable):
+        if not cacheable:
+            return _LineIndex.scan(blob, self._encoding)
+        # data_version changes on external commits. total_changes covers local edits.
+        generation = (self._conn.execute("PRAGMA data_version").fetchone()[0],
+                      self._conn.total_changes)
+        if generation != self._generation:
+            self._indexes.clear()
+            self._generation = generation
+        if rowid not in self._indexes:
+            self._indexes[rowid] = _LineIndex.scan(blob, self._encoding)
+            if len(self._indexes) > 16:
+                self._indexes.popitem(last=False)
+        self._indexes.move_to_end(rowid)
+        return self._indexes[rowid]
+
     def read(
         self, file_path: str, offset: int = 0, limit: int = 2000, *, expected_version: str | None = None,
     ) -> VersionedReadResult:
         if not valid_file_version(expected_version):
             return VersionedReadResult(error=INVALID_FILE_VERSION)
-        row = self._get_file(file_path)
         changed = 'File changed; restart reading from the first page.'
-        if row is None:
-            return VersionedReadResult(error=changed if expected_version is not None else f"File '{file_path}' not found")
-
-        # Hash and paginate the same committed row, even if another connection edits it now.
-        content = row["content"]
-        version = None
-        if limit > 0 or expected_version is not None:
-            version = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            if expected_version is not None and version != expected_version:
-                return VersionedReadResult(error=changed)
-
-        page = slice_read_response(
-            {"content": content, "encoding": "utf-8", "modified_at": row["modified_at"]},
-            offset, limit,
-        )
-        if page.error is not None or page.no_lines_requested:
-            version = None
-        return VersionedReadResult(**vars(page), file_version=version)
+        offset, limit = normalize_read_bounds(offset, limit)
+        with self._read_snapshot() as cacheable:
+            row = self._conn.execute(
+                "SELECT rowid, modified_at FROM files WHERE path = ?", (file_path,)
+            ).fetchone()
+            if row is None:
+                return VersionedReadResult(error=changed if expected_version else f"File '{file_path}' not found")
+            with self._conn.blobopen("files", "content", row["rowid"], readonly=True) as blob:
+                index = self._line_index(row["rowid"], blob, cacheable)
+                if expected_version and expected_version != index.version:
+                    return VersionedReadResult(error=changed)
+                data = {"content": "", "encoding": "utf-8", "modified_at": row["modified_at"]}
+                if index.blank:
+                    # DeepAgents preserves whitespace even for zero-limit requests.
+                    blob.seek(0)
+                    data["content"] = blob.read().decode(self._encoding)
+                    return VersionedReadResult(file_data=data,
+                        file_version=index.version if limit or expected_version else None)
+                if not limit:
+                    return VersionedReadResult(file_data=data, no_lines_requested=True)
+                if offset >= index.total:
+                    return VersionedReadResult(error=f"Line offset {offset} exceeds file length ({index.total} lines)")
+                end = min(offset + limit, index.total)
+                data["content"] = index.window(blob, self._encoding, offset, end)
+                return VersionedReadResult(file_data=data, file_version=index.version, total_lines=index.total,
+                    start_line=offset + 1, end_line=end, next_offset=end if end < index.total else None)
 
     async def aread(
         self, file_path: str, offset: int = 0, limit: int = 2000, *, expected_version: str | None = None,
@@ -253,6 +357,7 @@ class SQLiteBackend(BackendProtocol):
     def close(self):
         with self._lock:
             if not self._closed:
+                self._indexes.clear()
                 self._conn.close()
                 self._closed = True
 

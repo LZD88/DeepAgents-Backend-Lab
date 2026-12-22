@@ -24,6 +24,7 @@ from file_read import INVALID_FILE_VERSION, VersionedReadResult, valid_file_vers
 
 
 _BLOCK_BYTES = 32 * 1024
+_GREP_STREAM_BYTES = 256 * 1024
 _LINE_ENDS = tuple('\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029')
 
 
@@ -299,7 +300,8 @@ class SQLiteBackend(BackendProtocol):
         marks = ",".join("?" for _ in paths)
         with self._lock:
             return self._conn.execute(
-                f"SELECT path,content FROM files WHERE path IN ({marks}) ORDER BY path", paths
+                f"SELECT path,CASE WHEN size < ? THEN content END AS content "
+                f"FROM files WHERE path IN ({marks}) ORDER BY path", (_GREP_STREAM_BYTES, *paths)
             ).fetchall()
 
     def _grep_bodies(self, selected):
@@ -319,6 +321,45 @@ class SQLiteBackend(BackendProtocol):
         if paths:
             yield from self._body_batch(paths)
 
+    def _grep_large(self, path, pattern, limit):
+        """Search a single snapshot; only materialize long lines that will be returned."""
+        matches = []
+        with self._read_snapshot():
+            row = self._conn.execute("SELECT rowid FROM files WHERE path = ?", (path,)).fetchone()
+            if row is None:
+                return GrepResult(matches=[])
+            with self._conn.blobopen("files", "content", row["rowid"], readonly=True) as blob:
+                newline_bytes = len("\n".encode(self._encoding))
+                overlap = max(0, len(pattern) - 1)
+                tail = ""
+                found = False
+                line, start, position = 1, 0, 0
+                # grep uses literal LF, including an empty final line after a trailing LF.
+                for block in _blocks(blob, self._encoding):
+                    pieces = block.split("\n")
+                    for i, piece in enumerate(pieces):
+                        if not found:
+                            window = tail + piece
+                            found = pattern in window
+                            if found and limit is not None and len(matches) >= limit:
+                                return GrepResult(matches=matches, truncated=True)
+                            tail = window[-overlap:] if overlap else ""
+                        continued = position > start
+                        position += len(piece.encode(self._encoding))
+                        if i == len(pieces) - 1 and blob.tell() < len(blob):
+                            continue
+                        if found:
+                            if continued:
+                                resume = blob.tell()
+                                blob.seek(start)
+                                piece = blob.read(position - start).decode(self._encoding)
+                                blob.seek(resume)
+                            matches.append({"path": path, "line": line, "text": piece})
+                        start = position = position + newline_bytes
+                        line += 1
+                        tail, found = "", False
+        return GrepResult(matches=matches)
+
     def grep(
         self, pattern: str,
         path: Optional[str] = None,
@@ -333,8 +374,12 @@ class SQLiteBackend(BackendProtocol):
             return GrepResult(matches=[])
         matches = []
         for row in self._grep_bodies(selected):
-            result = grep_matches_from_files({row['path']: {'content': row['content']}}, pattern,
-                max_count=None if max_count is None else max_count - len(matches))
+            remaining = None if max_count is None else max_count - len(matches)
+            if row['content'] is None:
+                result = self._grep_large(row['path'], pattern, remaining)
+            else:
+                result = grep_matches_from_files({row['path']: {'content': row['content']}}, pattern,
+                                                 max_count=remaining)
             matches.extend(result.matches or [])
             if result.truncated:
                 return GrepResult(matches=matches, truncated=True)

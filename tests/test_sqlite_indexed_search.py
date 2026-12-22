@@ -109,7 +109,7 @@ class SQLiteIndexedSearchTests(unittest.TestCase):
             self.assertTrue(result.truncated)
             self.assertLess(max(sizes), 1024 * 1024)
             self.assertEqual(backend.grep("absent", "/").matches, [])
-            self.assertIn(1024 * 1024, sizes)
+            self.assertLess(max(sizes), 1024 * 1024)
 
     def test_root_unicode_exact_file_and_similar_prefix_glob_contract(self):
         with SQLiteBackend(metadata_batch_size=2) as backend:

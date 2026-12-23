@@ -265,7 +265,7 @@ class SQLiteBackend(BackendProtocol):
             # A Python instance lock cannot protect another connection/process.
             # Acquire the SQLite writer lock before reading the old value.
             self._conn.execute('BEGIN IMMEDIATE')
-            if self._get_file(file_path) is not None:
+            if self._conn.execute('SELECT 1 FROM files WHERE path=?', (file_path,)).fetchone() is not None:
                 return WriteResult(
                     error=f"File '{file_path}' already exists (create-only)."
                 )
@@ -282,9 +282,14 @@ class SQLiteBackend(BackendProtocol):
     ) -> EditResult:
         with self._lock, self._conn:
             self._conn.execute('BEGIN IMMEDIATE')
-            row = self._get_file(file_path)
-            if row is None:
+            meta = self._conn.execute(
+                "SELECT rowid, size FROM files WHERE path=?", (file_path,)
+            ).fetchone()
+            if meta is None:
                 return EditResult(error=f"File '{file_path}' not found")
+            if meta['size'] >= _GREP_STREAM_BYTES:
+                return self._edit_large(meta, file_path, old_string, new_string, replace_all)
+            row = self._get_file(file_path)
             result = perform_string_replacement(row["content"], old_string, new_string, replace_all)
             if isinstance(result, str):
                 return EditResult(error=result)
@@ -295,6 +300,73 @@ class SQLiteBackend(BackendProtocol):
                 (new_content, len(new_content.encode("utf-8")), now, file_path),
             )
         return EditResult(path=file_path, occurrences=occurrences)
+
+    def _pieces(self, source, needle):
+        """Emit literal slices and None for non-overlapping matches across UTF blocks."""
+        carry = ""
+        for block in _blocks(source, self._encoding):
+            text = carry + block
+            start = 0
+            while (pos := text.find(needle, start)) >= 0:
+                if pos > start:
+                    yield text[start:pos]
+                yield None
+                start = pos + len(needle)
+            stop = max(start, len(text) - len(needle) + 1)
+            if stop > start:
+                yield text[start:stop]
+            carry = text[stop:]
+        if carry:
+            yield carry
+
+    def _edit_large(self, meta, path, old, new, replace_all):
+        if not old:
+            return EditResult(error=perform_string_replacement("", old, new, replace_all))
+        with self._conn.blobopen("files", "content", meta["rowid"], readonly=True) as source:
+            hits = sum(piece is None for piece in self._pieces(source, old))
+            if not hits:
+                if len(old) > 1 and old.endswith("\n"):
+                    key = old[:-1]
+                    suffix = key.encode(self._encoding)
+                    source.seek(max(0, len(source) - len(suffix)))
+                    if source.read() == suffix:
+                        source.seek(0)
+                        count = sum(piece is None for piece in self._pieces(source, key))
+                        if count > 1:
+                            return EditResult(error=(
+                                "Error: old_string ends with a newline, but the file does not end with a newline. "
+                                f"With the trailing newline removed, old_string would appear {count} times in the file. "
+                                "Retry with the trailing newline removed and add surrounding context so the match is unique."
+                            ))
+                        return EditResult(error=perform_string_replacement(key, old, new, replace_all))
+                return EditResult(error=perform_string_replacement("", old, new, replace_all))
+            if hits > 1 and not replace_all:
+                return EditResult(error=(
+                    f"Error: String '{old}' appears {hits} times in file. "
+                    "Use replace_all=True to replace all instances, or provide a more specific string with surrounding context."
+                ))
+            replacement = new.encode(self._encoding)
+            length = len(source) + hits * (len(replacement) - len(old.encode(self._encoding)))
+            # Do not overwrite the source while expanding or shrinking the replacement.
+            self._conn.execute("CREATE TEMP TABLE IF NOT EXISTS edit_buffer(body BLOB)")
+            self._conn.execute("INSERT INTO edit_buffer(rowid,body) VALUES(1,zeroblob(?))", (length,))
+            source.seek(0)
+            with self._conn.blobopen("edit_buffer", "body", 1, name="temp") as target:
+                for piece in self._pieces(source, old):
+                    target.write(replacement if piece is None else piece.encode(self._encoding))
+                if target.tell() != length:
+                    raise RuntimeError("Incomplete SQLite edit")
+        size = meta["size"] + hits * (len(new.encode("utf-8")) - len(old.encode("utf-8")))
+        # A BLOB read from overflow pages can be tagged UTF-8 by SQLite even
+        # in a UTF-16 DB. Materialize a native BLOB expression before casting.
+        body = "body" if self._encoding == "UTF-8" else "coalesce(substr(body,1),zeroblob(0))"
+        self._conn.execute(
+            f"UPDATE files SET content=(SELECT CAST({body} AS TEXT) FROM edit_buffer WHERE rowid=1), "
+            "size=?, modified_at=? WHERE rowid=?", (size, datetime.now().isoformat(), meta["rowid"])
+        )
+        self._conn.execute("DELETE FROM edit_buffer WHERE rowid=1")
+        self._indexes.pop(meta["rowid"], None)
+        return EditResult(path=path, occurrences=hits)
 
     def _body_batch(self, paths):
         marks = ",".join("?" for _ in paths)

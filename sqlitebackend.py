@@ -28,11 +28,11 @@ _GREP_STREAM_BYTES = 256 * 1024
 _LINE_ENDS = tuple('\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029')
 
 
-def _blocks(blob, encoding):
+def _blocks(blob, encoding, block_bytes=_BLOCK_BYTES):
     """Yield decoded blocks without separating the two characters in CRLF."""
     decoder = codecs.getincrementaldecoder(encoding)()
     carry = ''
-    while raw := blob.read(_BLOCK_BYTES):
+    while raw := blob.read(block_bytes):
         final = blob.tell() == len(blob)
         text = carry + decoder.decode(raw, final=final)
         carry = ''
@@ -301,29 +301,56 @@ class SQLiteBackend(BackendProtocol):
             )
         return EditResult(path=file_path, occurrences=occurrences)
 
-    def _pieces(self, source, needle):
-        """Emit literal slices and None for non-overlapping matches across UTF blocks."""
+    def _edit_blocks(self, source, needle):
+        """Count left-to-right matches in C, carrying only an unmatched suffix."""
         carry = ""
-        for block in _blocks(source, self._encoding):
+        width = len(needle)
+        # Allow for a decoded block, an unfinished suffix and replacement data at once.
+        for block in _blocks(source, self._encoding, _BLOCK_BYTES // 2):
             text = carry + block
-            start = 0
-            while (pos := text.find(needle, start)) >= 0:
-                if pos > start:
-                    yield text[start:pos]
-                yield None
-                start = pos + len(needle)
-            stop = max(start, len(text) - len(needle) + 1)
-            if stop > start:
-                yield text[start:stop]
+            if width == 1:
+                yield text, text.count(needle)
+                continue
+            # The last split field starts after the last non-overlapping hit.
+            # rfind alone picks the wrong boundary for repeated prefixes (aaa / aa).
+            first = text.find(needle)
+            if first < 0:
+                count, tail = 0, len(text)
+            elif text.find(needle, first + width) < 0:
+                count, tail = 1, len(text) - first - width
+            else:
+                fields = text.split(needle)
+                count, tail = len(fields) - 1, len(fields[-1])
+                del fields
+            keep = min(width - 1, tail)
+            stop = len(text) - keep
             carry = text[stop:]
+            if stop:
+                yield text[:stop], count
         if carry:
-            yield carry
+            yield carry, 0
+
+    def _write_replaced(self, target, text, hits, old, new, replacement):
+        if not hits:
+            target.write(text.encode(self._encoding))
+        elif hits * len(replacement) <= _BLOCK_BYTES * 2:
+            target.write(text.replace(old, new).encode(self._encoding))
+        else:
+            # Bound memory even when a short needle expands to a large value.
+            fields = text.split(old)
+            step = max(1, _BLOCK_BYTES // len(replacement))
+            for start in range(0, len(fields), step):
+                if start:
+                    target.write(replacement)
+                merged = new.join(fields[start:start+step])
+                if merged:
+                    target.write(merged.encode(self._encoding))
 
     def _edit_large(self, meta, path, old, new, replace_all):
         if not old:
             return EditResult(error=perform_string_replacement("", old, new, replace_all))
         with self._conn.blobopen("files", "content", meta["rowid"], readonly=True) as source:
-            hits = sum(piece is None for piece in self._pieces(source, old))
+            hits = sum(n for _, n in self._edit_blocks(source, old))
             if not hits:
                 if len(old) > 1 and old.endswith("\n"):
                     key = old[:-1]
@@ -331,7 +358,7 @@ class SQLiteBackend(BackendProtocol):
                     source.seek(max(0, len(source) - len(suffix)))
                     if source.read() == suffix:
                         source.seek(0)
-                        count = sum(piece is None for piece in self._pieces(source, key))
+                        count = sum(n for _, n in self._edit_blocks(source, key))
                         if count > 1:
                             return EditResult(error=(
                                 "Error: old_string ends with a newline, but the file does not end with a newline. "
@@ -352,8 +379,8 @@ class SQLiteBackend(BackendProtocol):
             self._conn.execute("INSERT INTO edit_buffer(rowid,body) VALUES(1,zeroblob(?))", (length,))
             source.seek(0)
             with self._conn.blobopen("edit_buffer", "body", 1, name="temp") as target:
-                for piece in self._pieces(source, old):
-                    target.write(replacement if piece is None else piece.encode(self._encoding))
+                for text, count in self._edit_blocks(source, old):
+                    self._write_replaced(target, text, count, old, new, replacement)
                 if target.tell() != length:
                     raise RuntimeError("Incomplete SQLite edit")
         size = meta["size"] + hits * (len(new.encode("utf-8")) - len(old.encode("utf-8")))

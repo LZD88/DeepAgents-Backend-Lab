@@ -54,3 +54,11 @@ class LargeEditTests(unittest.TestCase):
                 db.write("/large", "旧" + "a" * 300000)
                 self.assertEqual(db.edit("/large", "旧", "采购").occurrences, 1)
                 self.assertEqual(db.grep("采购").matches[0]["text"], "采购" + "a" * 300000)
+
+    def test_dense_overlapping_prefixes_across_blocks_keep_leftmost_nonoverlapping_matches(self):
+        text = "芯" + "a" * 300001 + "末"
+        with SQLiteBackend() as db:
+            db.write("/dense", text)
+            result = db.edit("/dense", "aaa", "箱", replace_all=True)
+            self.assertEqual(result.occurrences, 100000)
+            self.assertEqual(db.grep("末").matches[0]["text"], text.replace("aaa", "箱"))

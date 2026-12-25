@@ -1,7 +1,10 @@
 """Exercise paginated reads against real SQLite storage and the DeepAgents contract."""
 import hashlib
+from contextlib import closing
+from pathlib import Path
 import sqlite3
 import sys
+from tempfile import TemporaryDirectory
 import tracemalloc
 import unittest
 
@@ -25,6 +28,8 @@ class SQLitePagingTests(unittest.TestCase):
             tracemalloc.start()
             try:
                 first = db.read('/large', limit=10)
+                self.assertIsNone(db.write('/other', 'old').error)
+                self.assertIsNone(db.edit('/other', 'old', 'new').error)
                 sys.setprofile(observe)
                 last = db.read('/large', 99990, 10, expected_version=first.file_version)
                 peak = tracemalloc.get_traced_memory()[1]
@@ -68,3 +73,18 @@ class SQLitePagingTests(unittest.TestCase):
             stale = db.read('/a', 1, 1, expected_version=first.file_version)
             self.assertIsNotNone(stale.error)
             self.assertEqual(db.read('/a', 1, 1).file_data['content'], 'new')
+
+    def test_legacy_file_detects_external_change_even_when_metadata_matches(self):
+        with TemporaryDirectory() as directory, closing(sqlite3.connect(Path(directory, 'old.db'))) as writer:
+            writer.execute('CREATE TABLE files(path TEXT PRIMARY KEY, content TEXT NOT NULL, '
+                           'size INTEGER NOT NULL, modified_at TEXT NOT NULL)')
+            with writer:
+                writer.execute('INSERT INTO files VALUES (?,?,?,?)', ('/a', 'one\ntwo', 7, '2026-01-01'))
+            with SQLiteBackend(str(Path(directory, 'old.db'))) as db:
+                for tail in ('new', 'end'):
+                    first = db.read('/a', limit=1)
+                    with writer:
+                        writer.execute('UPDATE OR IGNORE files SET content=? WHERE path=?', ('one\n' + tail, '/a'))
+                    stale = db.read('/a', 1, 1, expected_version=first.file_version)
+                    self.assertIsNotNone(stale.error)
+                    self.assertEqual(db.read('/a', 1, 1).file_data['content'], tail)

@@ -113,10 +113,32 @@ class SQLiteBackend(BackendProtocol):
                 modified_at TEXT NOT NULL
             )
         """)
-        self._conn.commit()
+        # Existing files keep their four-column layout. A missing revision means
+        # the file predates these triggers and hasn't changed since installation.
+        self._conn.executescript("""
+            BEGIN;
+            CREATE TABLE IF NOT EXISTS file_revisions (
+                path TEXT PRIMARY KEY, revision BLOB NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS files_revision_insert AFTER INSERT ON files
+            BEGIN
+                INSERT INTO file_revisions VALUES (NEW.path, randomblob(16))
+                ON CONFLICT(path) DO UPDATE SET revision = excluded.revision;
+            END;
+            CREATE TRIGGER IF NOT EXISTS files_revision_update AFTER UPDATE OF content, path ON files
+            BEGIN
+                DELETE FROM file_revisions WHERE path = OLD.path AND OLD.path <> NEW.path;
+                INSERT INTO file_revisions VALUES (NEW.path, randomblob(16))
+                ON CONFLICT(path) DO UPDATE SET revision = excluded.revision;
+            END;
+            CREATE TRIGGER IF NOT EXISTS files_revision_delete AFTER DELETE ON files
+            BEGIN
+                DELETE FROM file_revisions WHERE path = OLD.path;
+            END;
+            COMMIT;
+        """)
         self._encoding = self._conn.execute("PRAGMA encoding").fetchone()[0]
         self._indexes = OrderedDict()
-        self._generation = None
 
     # ---------- 内部工具 ----------
     def _get_file(self, path: str) -> Optional[sqlite3.Row]:
@@ -194,7 +216,7 @@ class SQLiteBackend(BackendProtocol):
 
     @contextmanager
     def _read_snapshot(self):
-        """Pin the row, change counter and blob to one SQLite snapshot."""
+        """Pin the row, file revision and blob to one SQLite snapshot."""
         with self._lock:
             if self._conn.in_transaction:
                 # Never cache uncommitted bytes or commit a caller's pending writes.
@@ -206,21 +228,16 @@ class SQLiteBackend(BackendProtocol):
             finally:
                 self._conn.rollback()
 
-    def _line_index(self, rowid, blob, cacheable):
+    def _line_index(self, path, revision, blob, cacheable):
         if not cacheable:
             return _LineIndex.scan(blob, self._encoding)
-        # data_version changes on external commits. total_changes covers local edits.
-        generation = (self._conn.execute("PRAGMA data_version").fetchone()[0],
-                      self._conn.total_changes)
-        if generation != self._generation:
-            self._indexes.clear()
-            self._generation = generation
-        if rowid not in self._indexes:
-            self._indexes[rowid] = _LineIndex.scan(blob, self._encoding)
+        cached = self._indexes.get(path)
+        if cached is None or cached[0] != revision:
+            self._indexes[path] = (revision, _LineIndex.scan(blob, self._encoding))
             if len(self._indexes) > 16:
                 self._indexes.popitem(last=False)
-        self._indexes.move_to_end(rowid)
-        return self._indexes[rowid]
+        self._indexes.move_to_end(path)
+        return self._indexes[path][1]
 
     def read(
         self, file_path: str, offset: int = 0, limit: int = 2000, *, expected_version: str | None = None,
@@ -231,12 +248,13 @@ class SQLiteBackend(BackendProtocol):
         offset, limit = normalize_read_bounds(offset, limit)
         with self._read_snapshot() as cacheable:
             row = self._conn.execute(
-                "SELECT rowid, modified_at FROM files WHERE path = ?", (file_path,)
+                "SELECT f.rowid, f.modified_at, r.revision FROM files f "
+                "LEFT JOIN file_revisions r ON r.path = f.path WHERE f.path = ?", (file_path,)
             ).fetchone()
             if row is None:
                 return VersionedReadResult(error=changed if expected_version else f"File '{file_path}' not found")
             with self._conn.blobopen("files", "content", row["rowid"], readonly=True) as blob:
-                index = self._line_index(row["rowid"], blob, cacheable)
+                index = self._line_index(file_path, row["revision"], blob, cacheable)
                 if expected_version and expected_version != index.version:
                     return VersionedReadResult(error=changed)
                 data = {"content": "", "encoding": "utf-8", "modified_at": row["modified_at"]}
@@ -392,7 +410,6 @@ class SQLiteBackend(BackendProtocol):
             "size=?, modified_at=? WHERE rowid=?", (size, datetime.now().isoformat(), meta["rowid"])
         )
         self._conn.execute("DELETE FROM edit_buffer WHERE rowid=1")
-        self._indexes.pop(meta["rowid"], None)
         return EditResult(path=path, occurrences=hits)
 
     def _body_batch(self, paths):

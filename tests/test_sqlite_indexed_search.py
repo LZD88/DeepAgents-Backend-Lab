@@ -4,6 +4,7 @@ import time
 import tracemalloc
 import unittest
 
+from deepagents.backends.utils import compile_grep_include_glob
 from sqlitebackend import SQLiteBackend
 
 
@@ -36,6 +37,35 @@ class SQLiteIndexedSearchTests(unittest.TestCase):
             print('\nSQLite 100000 unrelated / 12 target: baseline=%s; range=%s; '
                   'queries=%d; peak_bytes=%d; seconds=%.6f' % (
                       [row['detail'] for row in baseline], [row['detail'] for row in improved], len(statements), peak, elapsed))
+            statements.clear()
+            inferred = backend.grep('needle', '/', 'notes/*.txt')
+            self.assertEqual(result.matches, inferred.matches)
+            self.assertLessEqual(len(statements), 3)
+            statements.clear()
+            paths = backend.glob('/notes/*.txt').matches
+            self.assertEqual([item['path'] for item in result.matches], [item['path'] for item in paths])
+            self.assertLessEqual(len(statements), 2)
+
+    def test_directory_globs_keep_sdk_semantics_and_keyset_order(self):
+        with SQLiteBackend(metadata_batch_size=2) as backend:
+            names = ['notes', 'notes/01.txt', 'NOTES/02.TXT', 'noteſ/03.txt', 'notes/04.txt',
+                     'notes/05.txt', 'notes/06.txt', 'notes2/07.txt', 'notes/.hidden.txt',
+                     'notes/deep/08.txt', 'notes//deep/09.txt', r'notes\deep\10.txt',
+                     '中文/芯片/规格.txt', 'other/notes/11.txt']
+            for name in names:
+                backend.write('/work/' + name, 'needle')
+            backend.write('/notes/elsewhere.txt', 'needle')
+            for pattern in ('notes/*.txt', '/notes/**', 'notes/deep/*.txt', '中文/芯片/*.txt',
+                            '{notes,notes2}/*.txt', '*/notes/*.txt', '*.txt'):
+                with self.subTest(pattern=pattern):
+                    include = compile_grep_include_glob(pattern)
+                    expected = sorted('/work/' + name for name in names if include(name))
+                    result = backend.grep('needle', '/work/', pattern)
+                    self.assertEqual([m['path'] for m in result.matches], expected)
+                    self.assertEqual(sorted(m['path'] for m in backend.glob(pattern, 'work').matches), expected)
+            limited = backend.grep('needle', '/work', 'notes/*.txt', max_count=2)
+            self.assertTrue(limited.truncated)
+            self.assertEqual(len(limited.matches), 2)
 
     def test_keyset_batches_and_early_exit_read_only_needed_bodies(self):
         with SQLiteBackend(metadata_batch_size=4) as backend:

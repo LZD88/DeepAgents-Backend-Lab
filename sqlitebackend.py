@@ -27,6 +27,35 @@ _BLOCK_BYTES = 32 * 1024
 _GREP_STREAM_BYTES = 256 * 1024
 _LINE_ENDS = tuple('\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029')
 
+# The SDK uses platform glob semantics, while SQLite orders paths bytewise.
+_IGNORE_CASE = compile_grep_include_glob('a/b')('A/b')
+_SEPARATOR = r'[/\]' if compile_grep_include_glob('a/b')('a\\b') else '/'
+
+
+def _directory_globs(root, pattern):
+    """Conservative SQL prefilters for anchored, literal directory components."""
+    if not pattern or len(root) > 4096 or any(c in root for c in '*?[\0'):
+        return []
+    masks = [root.rstrip('/') + '/']
+    # Bound the number of wildcards and case combinations even for long input.
+    for part in pattern.lstrip('/').split('/', 4)[:-1]:
+        if not part or len(part) > 255 or any(c in part for c in '*?[{\\:\0'):
+            break
+        if _IGNORE_CASE and any(not c.isascii() and c.lower() != c.upper() for c in part):
+            break
+        for c in part:
+            if _IGNORE_CASE and c.isascii() and c.isalpha():
+                # Python's Unicode IGNORECASE also matches these four letters.
+                choices = c.lower() + c.upper() + {'i': 'İı', 'k': 'K', 's': 'ſ'}.get(c.lower(), '')
+                if '*' in masks[0] or '[' in masks[0] or len(masks) * len(choices) > 8:
+                    choices = ['[' + choices + ']']
+            else:
+                choices = [c]
+            masks = [mask + choice for mask in masks for choice in choices]
+        # Separators may repeat. The SDK matcher rejects extra levels afterwards.
+        masks = [mask + _SEPARATOR + '*' for mask in masks]
+    return masks if '*' in masks[0] else []
+
 
 def _blocks(blob, encoding, block_bytes=_BLOCK_BYTES):
     """Yield decoded blocks without separating the two characters in CRLF."""
@@ -187,10 +216,44 @@ class SQLiteBackend(BackendProtocol):
                     # Include the immediate successor itself, e.g. /foo0 after /foo/.
                     lower, inclusive = lower[:slash] + '0', True
 
+    def _glob_files(self, masks):
+        """Merge disjoint index ranges in path order without buffering whole directories."""
+        ranges = []
+        for mask in masks:
+            # Only increment a code point with a valid Unicode successor.
+            prefix = mask.partition('[')[0].partition('*')[0].rstrip('\ud7ff\U0010ffff')
+            upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+            ranges.append((prefix, upper, mask[:-1]))
+        after = ''
+        while True:
+            # Keep the cursor as the lower bound. A plain GLOB ? can make SQLite
+            # restart at the beginning of the directory on every page.
+            branches, args = [], []
+            for prefix, upper, mask in ranges:
+                if after >= upper:
+                    continue
+                lower = max(prefix, after)
+                op = '>' if lower == after else '>='
+                branches.append(f"SELECT path,size,modified_at FROM files WHERE path {op} ? "
+                                "AND path < ? AND path GLOB (? || '*')")
+                args.extend((lower, upper, mask))
+            if not branches:
+                return
+            with self._lock:
+                rows = self._conn.execute(' UNION ALL '.join(branches) + ' ORDER BY path LIMIT ?',
+                                          (*args, self._metadata_batch_size)).fetchall()
+            yield from rows
+            if len(rows) < self._metadata_batch_size:
+                return
+            after = rows[-1]['path']
+
     def _selected_files(self, path, glob=None):
         normalized = _normalize_path(path)
         matcher = compile_grep_include_glob(glob) if glob else None
-        return (row for row in self._all_files(normalized)
+        # Python's text order agrees with SQLite BINARY for UTF-8, not UTF-16.
+        masks = _directory_globs(normalized, glob) if self._encoding == 'UTF-8' else []
+        candidates = self._glob_files(masks) if masks else self._all_files(normalized)
+        return (row for row in candidates
                 if not matcher or matcher(_relative_to_root(row['path'], normalized)))
 
     # ---------- 文件系统操作 ----------

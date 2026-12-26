@@ -24,18 +24,9 @@ Agent 系统除了调用大模型，还需要在受控环境中读写文件、�
 
 ## 系统架构
 
-```mermaid
-flowchart LR
-    A[主 Agent] --> P[后端协议]
-    P --> S[StateBackend]
-    P --> Q[SQLiteBackend]
-    P --> O[OpenSandboxBackend]
-    Q --> DB[(SQLite 虚拟文件)]
-    O --> X[隔离沙箱]
-    X --> C[命令执行]
-    X --> F[文件操作]
-    X --> I[代码解释器]
-```
+[![DeepAgents 后端架构图，对比内存会话、SQLite 虚拟文件和 OpenSandbox 隔离执行，并展示独立的沙箱验证流程](docs/architecture/backend-lab.png)](docs/architecture/backend-lab.png)
+
+[查看高清大图](docs/architecture/backend-lab.png) · [可编辑 SVG 源图](docs/architecture/backend-lab.svg)
 
 ## 工程重点
 

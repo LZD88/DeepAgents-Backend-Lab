@@ -162,6 +162,23 @@ class BackendContractTests(unittest.TestCase):
                 self.assertNotEqual(restarted.file_version, first.file_version)
                 self.assertEqual(restarted.file_data['content'], 'new\n')
 
+    def test_file_contract_preserves_binary_content_and_result_order(self):
+        root = Path(__file__).resolve().parents[1]
+        manifest = json.loads((root / "contracts/platform.json").read_text(encoding="utf-8"))
+        operations = manifest["provides"]["sandbox.files"]["operations"]
+        with tempfile.TemporaryDirectory() as directory:
+            backend = OpenSandboxBackend(sandbox=FakeSandbox(directory))
+            paths = ["/part.bin", "relative", "/empty"]
+            payload = b"\xff\x00\x8a"
+            supported = {name: getattr(backend, name) for name in operations}
+            upload, download = supported["upload_files"], supported["download_files"]
+            uploads = upload(list(zip(paths, [payload, b"a", b""], strict=True)))
+            downloads = download(paths)
+            for results in (uploads, downloads):
+                self.assertEqual([r.path for r in results], paths)
+                self.assertEqual([r.error for r in results], [None, "invalid_path", None])
+            self.assertEqual([r.content for r in downloads], [payload, None, b""])
+
     def test_opensandbox_adapter_against_fake_transport(self):
         with tempfile.TemporaryDirectory() as directory:
             common_contract(self, OpenSandboxBackend(sandbox=FakeSandbox(directory)))

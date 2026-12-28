@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "repository": "lab",
+  "provides": {
+    "sandbox.files": {
+      "version": "1.0.0",
+      "operations": [
+        "upload_files",
+        "download_files"
+      ],
+      "guarantees": ["absolute-path", "invalid_path", "preserve-order", "binary-roundtrip"]
+    }
+  },
+  "requires": {}
+}

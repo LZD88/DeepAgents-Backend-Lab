@@ -77,6 +77,8 @@ backend = SQLiteBackend("agent-files.sqlite")
 backend.write("/notes/plan.md", "# 执行计划")
 ```
 
+SQLite 的 `grep` 按路径、行号返回结果，所有命中行的文本合计最多 1 MiB，按 UTF-8 字节计。单行超过 1 MiB 时只读取首次命中附近最多 8 KiB 的预览，并设置 `truncated=True`。普通行放不下时在该行前停止。若命中数或字节数刚好达到上限且没有遗漏，结果仍为完整。需要全文时可根据路径和行号调用 `read`。该预算只约束匹配文本，不包含路径或 Python 对象开销。
+
 ### 真实虚拟机验收
 
 先通过采购助手的 `start_web.py` 启动配置好的 VirtualBox/OpenSandbox 环境，再在本仓库根目录运行以下命令。命令从助手的 `.env` 读取沙箱配置，也可以使用本仓库 `.env` 和已设置的环境变量。

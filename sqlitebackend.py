@@ -3,7 +3,7 @@ from bisect import bisect_right
 import codecs
 from collections import OrderedDict
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import sqlite3
 from datetime import datetime
@@ -12,12 +12,12 @@ from typing import Optional
 
 from deepagents.backends.protocol import (
     BackendProtocol, WriteResult, EditResult, FileInfo,
-    LsResult, GrepResult, GlobResult,
+    LsResult, GrepMatch, GrepResult, GlobResult,
 )
 from deepagents.backends.utils import (
     InvalidGlobPatternError,
     _normalize_path, _relative_to_root, compile_grep_include_glob,
-    grep_matches_from_files, perform_string_replacement, normalize_read_bounds,
+    perform_string_replacement, normalize_read_bounds,
 )
 
 from file_read import INVALID_FILE_VERSION, VersionedReadResult, valid_file_version
@@ -25,6 +25,8 @@ from file_read import INVALID_FILE_VERSION, VersionedReadResult, valid_file_vers
 
 _BLOCK_BYTES = 32 * 1024
 _GREP_STREAM_BYTES = 256 * 1024
+_GREP_RESULT_BYTES = 1024 * 1024
+_GREP_PREVIEW_BYTES = 8 * 1024
 _LINE_ENDS = tuple('\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029')
 
 # The SDK uses platform glob semantics, while SQLite orders paths bytewise.
@@ -69,6 +71,44 @@ def _blocks(blob, encoding, block_bytes=_BLOCK_BYTES):
             text, carry = text[:-1], '\r'
         if text:
             yield text
+
+
+def _grep_preview(blob, encoding, start, end, hit, pattern):
+    """Read only the context around a verified match, on whole code point boundaries."""
+    # A UTF-16 SQLite database can use two storage bytes for one UTF-8 byte.
+    span = _GREP_PREVIEW_BYTES * (1 if encoding == "UTF-8" else 2)
+    left = max(start, hit - span)
+    resume = blob.tell()
+    try:
+        blob.seek(left)
+        before = blob.read(hit - left).decode(encoding, errors="ignore").encode("utf-8")
+        after = blob.read(min(end - hit, span)).decode(encoding, errors="ignore").encode("utf-8")
+    finally:
+        blob.seek(resume)
+    width = min(_GREP_PREVIEW_BYTES, len(pattern[:_GREP_PREVIEW_BYTES].encode("utf-8")))
+    prefix = max((_GREP_PREVIEW_BYTES - width) // 2, _GREP_PREVIEW_BYTES - len(after))
+    left_bytes = before[len(before) - min(prefix, len(before)):]
+    # Only the outermost characters can be split by the byte cuts.
+    return (left_bytes + after[:_GREP_PREVIEW_BYTES - len(left_bytes)]).decode("utf-8", errors="ignore")
+
+
+@dataclass
+class _GrepOutput:
+    limit: int | None
+    matches: list[GrepMatch] = field(default_factory=list)
+    remaining: int = _GREP_RESULT_BYTES
+    truncated: bool = False
+
+    def full(self):
+        return self.limit is not None and len(self.matches) >= self.limit
+
+    def append(self, path, line, text):
+        size = len(text.encode("utf-8"))
+        if self.full() or size > self.remaining:
+            return False
+        self.matches.append({"path": path, "line": line, "text": text})
+        self.remaining -= size
+        return True
 
 
 @dataclass
@@ -500,44 +540,54 @@ class SQLiteBackend(BackendProtocol):
         if paths:
             yield from self._body_batch(paths)
 
-    def _grep_large(self, path, pattern, limit):
-        """Search a single snapshot; only materialize long lines that will be returned."""
-        matches = []
+    def _grep_large(self, path, pattern, output):
+        """Return False when an actual hit would exceed the shared result budget."""
         with self._read_snapshot():
             row = self._conn.execute("SELECT rowid FROM files WHERE path = ?", (path,)).fetchone()
             if row is None:
-                return GrepResult(matches=[])
+                return True
             with self._conn.blobopen("files", "content", row["rowid"], readonly=True) as blob:
                 newline_bytes = len("\n".encode(self._encoding))
                 overlap = max(0, len(pattern) - 1)
                 tail = ""
-                found = False
+                hit = None
+                line_bytes = 0
                 line, start, position = 1, 0, 0
                 # grep uses literal LF, including an empty final line after a trailing LF.
                 for block in _blocks(blob, self._encoding):
                     pieces = block.split("\n")
                     for i, piece in enumerate(pieces):
-                        if not found:
+                        if hit is None:
                             window = tail + piece
-                            found = pattern in window
-                            if found and limit is not None and len(matches) >= limit:
-                                return GrepResult(matches=matches, truncated=True)
+                            offset = window.find(pattern)
+                            if offset >= 0:
+                                if output.full():
+                                    return False
+                                hit = position - len(tail.encode(self._encoding)) + len(window[:offset].encode(self._encoding))
                             tail = window[-overlap:] if overlap else ""
                         continued = position > start
-                        position += len(piece.encode(self._encoding))
+                        size = len(piece.encode(self._encoding))
+                        position += size
+                        line_bytes += size if self._encoding == "UTF-8" else len(piece.encode("utf-8"))
                         if i == len(pieces) - 1 and blob.tell() < len(blob):
                             continue
-                        if found:
-                            if continued:
+                        if hit is not None:
+                            if line_bytes > _GREP_RESULT_BYTES:
+                                piece = _grep_preview(blob, self._encoding, start, position, hit, pattern)
+                                output.truncated = True
+                            elif line_bytes > output.remaining:
+                                return False
+                            elif continued:
                                 resume = blob.tell()
                                 blob.seek(start)
                                 piece = blob.read(position - start).decode(self._encoding)
                                 blob.seek(resume)
-                            matches.append({"path": path, "line": line, "text": piece})
+                            if not output.append(path, line, piece):
+                                return False
                         start = position = position + newline_bytes
                         line += 1
-                        tail, found = "", False
-        return GrepResult(matches=matches)
+                        tail, hit, line_bytes = "", None, 0
+        return True
 
     def grep(
         self, pattern: str,
@@ -551,18 +601,16 @@ class SQLiteBackend(BackendProtocol):
             return GrepResult(error=str(error))
         except ValueError:
             return GrepResult(matches=[])
-        matches = []
+        output = _GrepOutput(max_count)
         for row in self._grep_bodies(selected):
-            remaining = None if max_count is None else max_count - len(matches)
             if row['content'] is None:
-                result = self._grep_large(row['path'], pattern, remaining)
+                if not self._grep_large(row['path'], pattern, output):
+                    return GrepResult(matches=output.matches, truncated=True)
             else:
-                result = grep_matches_from_files({row['path']: {'content': row['content']}}, pattern,
-                                                 max_count=remaining)
-            matches.extend(result.matches or [])
-            if result.truncated:
-                return GrepResult(matches=matches, truncated=True)
-        return GrepResult(matches=matches)
+                for line, text in enumerate(row['content'].split("\n"), 1):
+                    if pattern in text and not output.append(row['path'], line, text):
+                        return GrepResult(matches=output.matches, truncated=True)
+        return GrepResult(matches=output.matches, truncated=output.truncated)
 
     def glob(self, pattern: str, path: Optional[str] = None) -> GlobResult:
         try:
